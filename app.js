@@ -18,7 +18,7 @@ function parse(file) {
   });
 }
 
-async function show(file, save) {
+async function show(file, save, source = '') {
   $('data').textContent = 'Reading…';
   try {
     stats = await parse(file);
@@ -26,9 +26,9 @@ async function show(file, save) {
     $('data').textContent = error.message;
     return;
   }
-  let note = 'Stored on this device.';
+  let note = source || 'Stored on this device.';
   if (save) {
-    try { await saveExport(file); } catch { note = 'Could not be stored; pick it again next time.'; }
+    try { await saveExport(file); } catch { note = `${source} Could not be stored on this device.`.trim(); }
   }
   $('data').textContent =
     `${stats.nodes} nodes, ${stats.links} child links, ${stats.supertags} supertags ` +
@@ -145,4 +145,23 @@ async function setupXR() {
 
 setupXR().then((text) => { $('xr').textContent = text; });
 drawPanel();
-loadExport().then((file) => file && show(file, false)).catch(() => {});
+// A self-hosted server offers the export at data/latest.json. On GitHub Pages
+// there is none, so the copy stored on this device (or the file picker) is used.
+async function loadAutomatically() {
+  $('data').textContent = 'Looking for your export…';
+  try {
+    const response = await fetch('./data/latest.json', { cache: 'no-cache' });
+    if (response.ok) {
+      const date = response.headers.get('Last-Modified');
+      const note = date ? `From your server, file dated ${new Date(date).toLocaleString()}.` : 'From your server.';
+      return await show(await response.blob(), true, note);
+    }
+  } catch {
+    // Server not reachable: fall back to the stored copy.
+  }
+  const file = await loadExport().catch(() => null);
+  if (file) return show(file, false);
+  $('data').textContent = 'No export loaded.';
+}
+
+loadAutomatically();

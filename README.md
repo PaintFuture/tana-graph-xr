@@ -13,3 +13,15 @@ Open the GitHub Pages site on the headset, pick your export, press **Enter passt
 No build step. Serve the folder with any static server and open `http://localhost:<port>`.
 
 three.js is vendored in `vendor/` under its MIT license.
+
+## Self-host with automatic loading
+On a Linux box that shares a folder with Samba, `server/install.sh` serves the app over HTTPS on your home network
+and the app loads `tana/latest.json` from that share by itself.
+
+1. Create a free name at duckdns.org and copy the token.
+2. On the box: `sudo bash install.sh` (options: `SHARE`, `MEDIA`, `PORT`, `RUN_AS`, `IP`).
+3. If your router blocks DNS answers that point into your own network (FRITZ!Box does), add `<name>.duckdns.org`
+   to its DNS rebind protection exceptions.
+4. Save your export as `tana/latest.json` in the share and open the printed address on the headset.
+
+Update the app later with `sudo git -C /opt/tana-graph-xr pull`.
