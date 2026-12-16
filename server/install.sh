@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Serves Tana Graph XR and your latest export over HTTPS from a Linux box (e.g. a Raspberry Pi).
-# Before running: create a name at https://www.duckdns.org and copy your token.
-# Run:  sudo bash install.sh
+# Two certificate modes:
+#   sudo bash install.sh                    DuckDNS name + Let's Encrypt (create the name at duckdns.org first)
+#   sudo MODE=selfsigned bash install.sh    Caddy's own certificate; the browser shows a warning
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "Run with sudo."; exit 1; }
 for tool in curl git; do command -v "$tool" >/dev/null || { echo "Please install $tool first."; exit 1; }; done
 
+MODE="${MODE:-duckdns}"
+[ "$MODE" = duckdns ] || [ "$MODE" = selfsigned ] || { echo "MODE must be duckdns or selfsigned."; exit 1; }
 PORT="${PORT:-8443}"
 SHARE="${SHARE:-media}"
 APP=/opt/tana-graph-xr
@@ -21,10 +24,13 @@ if ss -ltn | awk '{print $4}' | grep -q ":$PORT\$" && ! systemctl is-active --qu
 fi
 
 IP="${IP:-$(ip -4 route get 1.1.1.1 | sed -n 's/.*src \([0-9.]*\).*/\1/p')}"
-read -rp "DuckDNS name (without .duckdns.org): " NAME
-read -rsp "DuckDNS token: " TOKEN; echo
+if [ "$MODE" = duckdns ]; then
+  read -rp "DuckDNS name (without .duckdns.org): " NAME
+  read -rsp "DuckDNS token: " TOKEN; echo
+  [[ "$NAME" =~ ^[a-z0-9-]+$ && "$TOKEN" =~ ^[A-Za-z0-9-]+$ ]] || { echo "Check the name and token."; exit 1; }
+fi
 read -rsp "Choose a password for the page (user name is 'tana'): " PASSWORD; echo
-[[ "$NAME" =~ ^[a-z0-9-]+$ && "$TOKEN" =~ ^[A-Za-z0-9-]+$ && ${#PASSWORD} -ge 8 ]] || { echo "Check the name and token; the password needs 8+ characters."; exit 1; }
+[ ${#PASSWORD} -ge 8 ] || { echo "The password needs 8+ characters."; exit 1; }
 
 case "$(uname -m)" in
   aarch64) ARCH=arm64 ;;
@@ -32,13 +38,27 @@ case "$(uname -m)" in
   x86_64) ARCH=amd64 ;;
   *) echo "Unsupported processor: $(uname -m)"; exit 1 ;;
 esac
-echo "Downloading Caddy with DuckDNS support from caddyserver.com..."
-curl -fsSL -o /usr/local/bin/caddy-tana "https://caddyserver.com/api/download?os=linux&arch=$ARCH&p=github.com/caddy-dns/duckdns"
+PLUGIN=''
+[ "$MODE" = duckdns ] && PLUGIN='&p=github.com/caddy-dns/duckdns'
+echo "Downloading Caddy from caddyserver.com..."
+curl -fsSL -o /usr/local/bin/caddy-tana "https://caddyserver.com/api/download?os=linux&arch=$ARCH$PLUGIN"
 chmod 755 /usr/local/bin/caddy-tana
 
-# Point the name at this box. The token goes to curl on stdin so it is not visible in the process list.
-ANSWER=$(printf 'url = "https://www.duckdns.org/update?domains=%s&token=%s&ip=%s"\n' "$NAME" "$TOKEN" "$IP" | curl -fsS -K -)
-[ "$ANSWER" = OK ] || { echo "DuckDNS refused the name or token."; exit 1; }
+if [ "$MODE" = duckdns ]; then
+  # Point the name at this box. The token goes to curl on stdin so it is not visible in the process list.
+  ANSWER=$(printf 'url = "https://www.duckdns.org/update?domains=%s&token=%s&ip=%s"\n' "$NAME" "$TOKEN" "$IP" | curl -fsS -K -)
+  [ "$ANSWER" = OK ] || { echo "DuckDNS refused the name or token."; exit 1; }
+  SITE="$NAME.duckdns.org:$PORT"
+  URL="https://$SITE"
+  TLS="tls {
+		dns duckdns $TOKEN
+	}"
+else
+  # The site block has to name each address: a bare :$PORT would get no certificate.
+  SITE="https://$IP:$PORT, https://$(hostname).local:$PORT, https://localhost:$PORT"
+  URL="https://$IP:$PORT"
+  TLS="tls internal"
+fi
 
 if [ -d "$APP/.git" ]; then git -C "$APP" pull --ff-only; else git clone --depth 1 "$REPO" "$APP"; fi
 
@@ -50,12 +70,11 @@ cat > /etc/tana-graph-xr/Caddyfile <<CADDY
 {
 	admin off
 	auto_https disable_redirects
+	skip_install_trust
 }
 
-$NAME.duckdns.org:$PORT {
-	tls {
-		dns duckdns $TOKEN
-	}
+$SITE {
+	$TLS
 	basic_auth {
 		tana $HASH
 	}
@@ -108,5 +127,11 @@ systemctl restart tana-graph-xr
 
 echo
 echo "Done. Put your export at:  \\\\<this box>\\$SHARE\\tana\\latest.json"
-echo "Then open on the Pico:     https://$NAME.duckdns.org:$PORT"
-echo "The first certificate can take a minute. Logs: journalctl -u tana-graph-xr -f"
+echo "Then open on the Pico:     $URL"
+if [ "$MODE" = selfsigned ]; then
+  echo "Accept the certificate warning, or install this root certificate on the headset:"
+  echo "  /var/lib/tana-graph-xr/caddy/pki/authorities/local/root.crt"
+else
+  echo "The first certificate can take a minute."
+fi
+echo "Logs: journalctl -u tana-graph-xr -f"

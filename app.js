@@ -109,7 +109,12 @@ function frame(time) {
 }
 
 // ---- XR ----
+function setButtons(disabled) {
+  for (const button of $('modes').children) button.disabled = disabled;
+}
+
 async function enter(sessionMode) {
+  setButtons(true);
   try {
     const session = await navigator.xr.requestSession(sessionMode, {
       requiredFeatures: ['local-floor'],
@@ -119,12 +124,12 @@ async function enter(sessionMode) {
     session.addEventListener('end', () => {
       mode = null;
       renderer.setAnimationLoop(null);
-      $('enter').disabled = false;
+      setButtons(false);
     });
-    $('enter').disabled = true;
     await renderer.xr.setSession(session);
     renderer.setAnimationLoop(frame);
   } catch (error) {
+    setButtons(false);
     $('xr').textContent = `Could not start XR: ${error.message}`;
   }
 }
@@ -132,15 +137,18 @@ async function enter(sessionMode) {
 async function setupXR() {
   if (!window.isSecureContext) return 'Not a secure page: open it over HTTPS or localhost.';
   if (!navigator.xr) return 'This browser has no WebXR.';
+  const supported = [];
   for (const [sessionMode, label] of [['immersive-ar', 'Enter passthrough'], ['immersive-vr', 'Enter VR']]) {
-    if (await navigator.xr.isSessionSupported(sessionMode).catch(() => false)) {
-      $('enter').textContent = label;
-      $('enter').disabled = false;
-      $('enter').onclick = () => enter(sessionMode);
-      return `Secure page, ${sessionMode} supported.`;
-    }
+    if (!(await navigator.xr.isSessionSupported(sessionMode).catch(() => false))) continue;
+    const button = document.createElement('button');
+    button.textContent = label;
+    button.onclick = () => enter(sessionMode);
+    $('modes').append(button);
+    supported.push(sessionMode);
   }
-  return 'Secure page, but no immersive mode on this device.';
+  return supported.length
+    ? `Secure page, ${supported.join(' and ')} supported.`
+    : 'Secure page, but no immersive mode on this device.';
 }
 
 setupXR().then((text) => { $('xr').textContent = text; });
