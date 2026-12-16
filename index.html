@@ -10,15 +10,34 @@
 </head>
 <body>
   <main>
-    <h1>Tana Graph XR</h1>
-    <p>Headset test. Your export is read on this device and never uploaded.</p>
-    <label for="file">Tana JSON export</label>
-    <input id="file" type="file" accept=".json,application/json">
+    <h1>Knowledge Galaxy</h1>
     <p id="data" role="status">No export loaded.</p>
     <span id="modes"></span>
-    <button id="forget">Forget my data</button>
-    <p id="xr">Checking XR…</p>
+    <button id="view">Timeline</button>
+    <button id="overview">Overview</button>
+    <input id="search" type="search" placeholder="Find a star…" aria-label="Find a node">
+    <div id="results"></div>
+    <details>
+      <summary>Data and legend</summary>
+      <label for="file">Tana JSON export (stays on this device)</label>
+      <input id="file" type="file" accept=".json,application/json">
+      <button id="forget">Forget my data</button>
+      <label for="domains">Leave out people with these email domains (kept on this device)</label>
+      <input id="domains" type="text" placeholder="example.com" autocapitalize="off" spellcheck="false">
+      <p><b class="child">Child</b> · <b class="field">Field</b> · <b class="reference">Reference</b> links come from Tana.
+        Galaxies are grouped by this app from your branches and #person.
+        The timeline dates a node by its daily note, otherwise by when it was created.
+        Google Calendar events and contacts are left out; #person nodes stay.</p>
+      <p id="legend"></p>
+    </details>
+    <p id="xr" class="quiet">Checking XR…</p>
+    <p id="fps" class="quiet"></p>
   </main>
+  <aside id="card" hidden>
+    <h2 id="card-name"></h2>
+    <p id="card-tags"></p>
+    <div id="card-links"></div>
+  </aside>
   <script type="module" src="app.js"></script>
 </body>
 </html>

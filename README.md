@@ -1,7 +1,7 @@
 # Tana Graph XR
 
 WebXR (three.js) view of a Tana knowledge graph, developed with the PICO 4 Ultra in mind.
-Current state: a headset test page. It loads a Tana JSON export, counts nodes and shows them on a panel in passthrough or VR.
+Current state: a first galaxy view. Every node is a star, grouped into galaxies by branch; select one to see its child, field and reference links. A timeline view shows the same stars by date. Google Calendar imports are left out, except #person nodes.
 
 Your export is read in the browser and stored only on your device. The page's content security policy blocks requests to other sites.
 Never commit an export to this repository (`*.json` is ignored).

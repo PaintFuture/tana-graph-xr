@@ -1,0 +1,205 @@
+// Draws the universe. Everything here is rebuilt from the export; nothing is stored.
+import * as THREE from './vendor/three.module.js';
+
+export const LINK_COLORS = ['#e8ecf4', '#ffc861', '#5fe3ff']; // child, field, reference
+const TAG_COLORS = ['#ff9d6b', '#6be4ff', '#c59bff', '#7dffa8', '#ff7fb6', '#ffe36b', '#8fa8ff', '#ff6f6f', '#54e0c7', '#d5ff7a'];
+
+const vertexShader = `
+  attribute float size;
+  attribute vec3 tint;
+  uniform float zoom;
+  uniform float height;
+  varying vec3 vTint;
+  void main() {
+    vec4 mv = modelViewMatrix * vec4(position, 1.0);
+    gl_Position = projectionMatrix * mv;
+    gl_PointSize = clamp(size * sqrt(zoom) * projectionMatrix[1][1] * height * 0.5 / -mv.z, 2.0, 64.0);
+    vTint = tint;
+  }`;
+const fragmentShader = `
+  varying vec3 vTint;
+  void main() {
+    float d = length(gl_PointCoord - 0.5) * 2.0;
+    if (d > 1.0) discard;
+    float core = smoothstep(0.38, 0.0, d);
+    float glow = exp(-d * d * 4.0) * 0.55;
+    gl_FragColor = vec4(mix(vTint, vec3(1.0), core * 0.3), core + glow * 0.8);
+  }`;
+
+function glowTexture() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const g = c.getContext('2d');
+  const fill = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+  fill.addColorStop(0, 'rgba(255,255,255,1)');
+  fill.addColorStop(0.4, 'rgba(255,255,255,0.35)');
+  fill.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = fill;
+  g.fillRect(0, 0, 128, 128);
+  return new THREE.CanvasTexture(c);
+}
+
+// A text sprite. `height` is the height of one line in metres.
+export function label(lines, { height = 0.022, color = '#ffffff', back = 'rgba(8,11,20,0.78)', center } = {}) {
+  const c = document.createElement('canvas');
+  let g = c.getContext('2d');
+  const font = '40px system-ui, sans-serif';
+  g.font = font;
+  const rows = lines.map((l) => (typeof l === 'string' ? { text: l, color } : l))
+    .map((r) => ({ ...r, text: r.text.length > 44 ? `${r.text.slice(0, 43)}…` : r.text }));
+  c.width = Math.ceil(Math.max(...rows.map((r) => g.measureText(r.text).width))) + 32;
+  c.height = rows.length * 52 + 16;
+  g = c.getContext('2d');
+  if (back) {
+    g.fillStyle = back;
+    g.beginPath();
+    g.roundRect(0, 0, c.width, c.height, 18);
+    g.fill();
+  }
+  g.font = font;
+  g.textBaseline = 'middle';
+  rows.forEach((r, i) => { g.fillStyle = r.color; g.fillText(r.text, 16, 34 + i * 52); });
+  const map = new THREE.CanvasTexture(c);
+  map.colorSpace = THREE.SRGBColorSpace;
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map, depthTest: false, transparent: true }));
+  const h = height * (c.height / 52);
+  sprite.scale.set(h * (c.width / c.height), h, 1);
+  if (center) sprite.center.set(...center);
+  sprite.renderOrder = 10;
+  return sprite;
+}
+
+export function discard(object) {
+  object.removeFromParent();
+  object.traverse((o) => {
+    o.material?.map?.dispose();
+    o.material?.dispose();
+    if (!o.isSprite) o.geometry?.dispose();
+  });
+}
+
+export function createGalaxy(universe) {
+  const { nodes, edges, positions, degree, galaxyOf, galaxies } = universe;
+  const group = new THREE.Group();
+
+  const counts = new Map();
+  for (const node of nodes) for (const t of node.tags) counts.set(t, (counts.get(t) ?? 0) + 1);
+  const tagColors = new Map([...counts].sort((a, b) => b[1] - a[1]).slice(0, TAG_COLORS.length).map(([t], i) => [t, TAG_COLORS[i]]));
+  const galaxyColors = galaxies.map((_, i) => new THREE.Color().setHSL((0.6 + i * 0.381966) % 1, 0.9, 0.6));
+
+  const tint = new Float32Array(nodes.length * 3);
+  const size = new Float32Array(nodes.length);
+  const color = new THREE.Color();
+  nodes.forEach((node, i) => {
+    const tagged = node.tags.find((t) => tagColors.has(t));
+    if (tagged) color.setStyle(tagColors.get(tagged), THREE.LinearSRGBColorSpace);
+    else color.copy(galaxyColors[galaxyOf[i]]).convertLinearToSRGB();
+    color.toArray(tint, i * 3);
+    size[i] = Math.min(0.022, 0.0042 + 0.0016 * Math.sqrt(degree[i]) + (tagged ? 0.0018 : 0));
+  });
+
+  const starGeometry = new THREE.BufferGeometry();
+  const current = positions.slice(); // what is on screen, between the two layouts
+  starGeometry.setAttribute('position', new THREE.BufferAttribute(current, 3));
+  starGeometry.setAttribute('tint', new THREE.BufferAttribute(tint, 3));
+  starGeometry.setAttribute('size', new THREE.BufferAttribute(size, 1));
+  const uniforms = { zoom: { value: 1 }, height: { value: 1000 } };
+  const stars = new THREE.Points(starGeometry, new THREE.ShaderMaterial({
+    uniforms, vertexShader, fragmentShader, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  }));
+
+  // Faint filaments: child links only, so the shape of each branch shows.
+  const childEdges = edges.filter((e) => e.type === 0);
+  const lines = new Float32Array(childEdges.length * 6);
+  const lineColors = new Float32Array(childEdges.length * 6);
+  childEdges.forEach((e, i) => {
+        lineColors.set(tint.subarray(e.a * 3, e.a * 3 + 3), i * 6);
+    lineColors.set(tint.subarray(e.b * 3, e.b * 3 + 3), i * 6 + 3);
+  });
+  const lineGeometry = new THREE.BufferGeometry();
+  lineGeometry.setAttribute('position', new THREE.BufferAttribute(lines, 3));
+  lineGeometry.setAttribute('color', new THREE.BufferAttribute(lineColors, 3));
+  const filaments = new THREE.LineSegments(lineGeometry, new THREE.LineBasicMaterial({
+    vertexColors: true, transparent: true, opacity: 0.11, depthWrite: false, blending: THREE.AdditiveBlending,
+  }));
+  const drawFilaments = () => {
+    childEdges.forEach((e, i) => {
+      for (let k = 0; k < 3; k++) {
+        lines[i * 6 + k] = current[e.a * 3 + k];
+        lines[i * 6 + 3 + k] = current[e.b * 3 + k];
+      }
+    });
+    lineGeometry.attributes.position.needsUpdate = true;
+  };
+  drawFilaments();
+  stars.frustumCulled = filaments.frustumCulled = false;
+  group.add(filaments, stars);
+
+  // Time axis, shown only in the timeline.
+  const axis = new THREE.LineSegments(
+    new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(-1.3, -0.5, 0), new THREE.Vector3(1.3, -0.5, 0),
+      ...universe.time.marks.flatMap((m) => [new THREE.Vector3(m.x, -0.5, 0), new THREE.Vector3(m.x, m.text ? -0.44 : -0.475, 0)]),
+    ]),
+    new THREE.LineBasicMaterial({ color: 0x8892b8, transparent: true, opacity: 0 })
+  );
+  group.add(axis);
+  const nebulae = [];
+
+  const texture = glowTexture();
+  galaxies.forEach((g, i) => {
+    if (g.count < 100) return;
+    const nebula = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: texture, color: galaxyColors[i], transparent: true, opacity: 0.11, depthWrite: false, blending: THREE.AdditiveBlending,
+    }));
+    nebula.position.fromArray(g.center);
+    nebula.scale.setScalar(g.radius * 2.6);
+    group.add(nebula);
+    nebulae.push(nebula);
+  });
+
+  const neighbours = (i) => {
+    const out = [];
+    for (const e of edges) {
+      if (e.a === i) out.push({ node: e.b, type: e.type, label: e.label, out: true });
+      else if (e.b === i) out.push({ node: e.a, type: e.type, label: e.label, out: false });
+    }
+    return out;
+  };
+
+  // Nearest star to a ray, measured as an angle so it works at any zoom.
+  const inverse = new THREE.Matrix4();
+  const ray = new THREE.Ray();
+  const pick = (worldRay) => {
+    group.updateWorldMatrix(true, false);
+    ray.copy(worldRay).applyMatrix4(inverse.copy(group.matrixWorld).invert());
+    const o = ray.origin, d = ray.direction.normalize();
+    let best = -1, bestAngle = 0.022;
+    for (let i = 0; i < nodes.length; i++) {
+      const x = current[i * 3] - o.x, y = current[i * 3 + 1] - o.y, z = current[i * 3 + 2] - o.z;
+      const t = x * d.x + y * d.y + z * d.z;
+      if (t <= 0) continue;
+      const angle = Math.sqrt(Math.max(0, x * x + y * y + z * z - t * t)) / t;
+      if (angle < bestAngle) { bestAngle = angle; best = i; }
+    }
+    return best;
+  };
+
+  // 0 = galaxy, 1 = timeline. Call every frame; it eases towards the target.
+  let mix = 0, target = 0;
+  const setTimeline = (on) => { target = on ? 1 : 0; };
+  const update = (delta) => {
+    if (mix === target) return false;
+    mix = target > mix ? Math.min(target, mix + delta / 1.4) : Math.max(target, mix - delta / 1.4);
+    const k = mix * mix * (3 - 2 * mix);
+    for (let i = 0; i < current.length; i++) current[i] = positions[i] + (universe.time.positions[i] - positions[i]) * k;
+    starGeometry.attributes.position.needsUpdate = true;
+    drawFilaments();
+    filaments.material.opacity = 0.11 * (1 - k) + 0.012 * k;
+    axis.material.opacity = 0.7 * k;
+    for (const n of nebulae) n.material.opacity = 0.11 * (1 - k);
+    return true;
+  };
+
+  return { group, uniforms, tagColors, neighbours, pick, current, setTimeline, update };
+}

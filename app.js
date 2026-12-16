@@ -1,111 +1,388 @@
 import * as THREE from './vendor/three.module.js';
 import { saveExport, loadExport, forgetExport } from './store.js';
+import { createGalaxy, label, discard, LINK_COLORS } from './galaxy.js';
+import { createControls } from './controls.js';
 
 const $ = (id) => document.getElementById(id);
-let stats = null;
-let mode = null;
+const KINDS = ['child', 'field', 'reference'];
+const HOME = new THREE.Vector3(0, 1.2, -1.55);
+const TILT = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), 0.65);
+
+// ---- scene ----
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.prepend(renderer.domElement);
+
+const SPACE = new THREE.Color('#05070f');
+const scene = new THREE.Scene();
+scene.background = SPACE;
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.02, 100);
+camera.position.set(0, 1.7, 0.7);
+camera.lookAt(HOME);
+
+// Distant background stars (hidden in passthrough).
+const dust = new THREE.Points(
+  new THREE.BufferGeometry().setFromPoints(Array.from({ length: 900 }, () =>
+    new THREE.Vector3().randomDirection().multiplyScalar(25 + Math.random() * 20))),
+  new THREE.PointsMaterial({ color: 0x6f7896, size: 1.5, sizeAttenuation: false })
+);
+scene.add(dust);
+
+let universe = null; // data from the worker
+let galaxy = null;   // its drawing
+let selected = -1;
+let flight = null;   // where the camera is heading
+let overlay = [];    // highlight lines and labels of the selection
+let names = [];      // galaxy name labels
+let timeLabels = []; // year and strand labels of the timeline
+let timelineOn = false;
+let xrButton = null; // the view switch inside the headset
+let fileDate = '';
+
+function build(data) {
+  clearSelection();
+  if (galaxy) discard(galaxy.group);
+  names.forEach((n) => discard(n.sprite));
+  universe = data;
+  galaxy = createGalaxy(data);
+  galaxy.group.position.copy(HOME);
+  galaxy.group.quaternion.copy(TILT);
+  scene.add(galaxy.group);
+  names = data.galaxies.filter((g) => g.count >= 60).map((g) => {
+    const sprite = label([g.name], { height: 0.04, back: null, color: '#cdd6f4' });
+    scene.add(sprite);
+    return { sprite, at: new THREE.Vector3(g.center[0], g.center[1] + g.radius * 0.35, g.center[2]) };
+  });
+  timeLabels.forEach((l) => discard(l.sprite));
+  timeLabels = [
+    ...data.time.marks.filter((m) => m.text).map((m) => ({ text: m.text, at: [m.x, -0.57, 0], color: '#cdd6f4', height: 0.045 })),
+    ...data.time.lanes.map((l) => ({ text: `#${l.tag}`, at: l.at, color: galaxy.tagColors.get(l.tag) ?? '#cdd6f4', height: 0.028 })),
+  ].map(({ text, at, color, height }) => {
+    const sprite = label([text], { height, back: null, color });
+    scene.add(sprite);
+    return { sprite, at: new THREE.Vector3(...at) };
+  });
+  galaxy.setTimeline(timelineOn);
+  legend();
+}
+
+const worldOf = (i, target = new THREE.Vector3()) =>
+  galaxy.group.localToWorld(target.fromArray(galaxy.current, i * 3));
+
+// ---- selection ----
+function clearSelection() {
+  selected = -1;
+  overlay.forEach((o) => discard(o.object));
+  overlay = [];
+  $('card').hidden = true;
+}
+
+function select(i) {
+  clearSelection();
+  if (i < 0) return;
+  selected = i;
+  const node = universe.nodes[i];
+  const links = galaxy.neighbours(i);
+
+  const points = [], colors = [];
+  for (const l of links) {
+    const c = new THREE.Color(LINK_COLORS[l.type]);
+    points.push(new THREE.Vector3().fromArray(galaxy.current, i * 3), new THREE.Vector3().fromArray(galaxy.current, l.node * 3));
+    colors.push(c.r, c.g, c.b, c.r, c.g, c.b);
+  }
+  if (links.length) {
+    const geometry = new THREE.BufferGeometry().setFromPoints(points);
+    geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    const lines = new THREE.LineSegments(geometry, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: THREE.MathUtils.clamp(14 / links.length, 0.07, 0.85), depthTest: false }));
+    galaxy.group.add(lines);
+    overlay.push({ object: lines });
+  }
+
+  const tags = node.tags.map((t) => `#${t}`).join(' ');
+  const counts = KINDS.map((k, t) => [links.filter((l) => l.type === t).length, k]).filter(([c]) => c).map(([c, k]) => `${c} ${k}`).join(' · ');
+  const title = label(
+    [node.name, ...(tags ? [{ text: tags, color: '#ffc861' }] : []), { text: counts || 'no links', color: '#9aa5c4' }],
+    { height: 0.024, center: [0, 0] }
+  );
+  scene.add(title);
+  overlay.push({ object: title, node: i });
+  for (const l of links.slice(0, 14)) {
+    const text = l.label ? `${l.label}: ${universe.nodes[l.node].name}` : universe.nodes[l.node].name;
+    const sprite = label([{ text, color: LINK_COLORS[l.type] }], { height: 0.016 });
+    scene.add(sprite);
+    overlay.push({ object: sprite, node: l.node });
+  }
+  showCard(node, links, tags);
+  fly(i);
+}
+
+// Bring a star to arm's length in front of the viewer and zoom in on it.
+function fly(i) {
+  const view = renderer.xr.isPresenting ? renderer.xr.getCamera() : camera;
+  const eye = view.getWorldPosition(new THREE.Vector3());
+  const anchor = view.getWorldDirection(new THREE.Vector3()).multiplyScalar(0.85).add(eye);
+  const scale = THREE.MathUtils.clamp(Math.max(galaxy.group.scale.x, 4), 0.2, 30);
+  const local = new THREE.Vector3().fromArray(galaxy.current, i * 3);
+  const position = anchor.sub(local.multiplyScalar(scale).applyQuaternion(galaxy.group.quaternion));
+  flight = { position, scale };
+}
+
+function showCard(node, links, tags) {
+  $('card').hidden = false;
+  $('card-name').textContent = node.name;
+  $('card-tags').textContent = tags;
+  $('card-links').replaceChildren(...links.slice(0, 60).map((l) => {
+    const button = document.createElement('button');
+    button.className = `link ${KINDS[l.type]}`;
+    const name = universe.nodes[l.node].name;
+    button.textContent = `${l.out ? '→' : '←'} ${l.label ? `${l.label}: ` : ''}${name}`;
+    button.onclick = () => select(l.node);
+    return button;
+  }));
+}
+
+function legend() {
+  $('legend').replaceChildren(...[...galaxy.tagColors].map(([tag, color]) => {
+    const span = document.createElement('span');
+    span.textContent = `#${tag}`;
+    span.style.color = color;
+    return span;
+  }));
+}
+
+function search(text) {
+  const q = text.trim().toLowerCase();
+  const found = [];
+  for (let i = 0; q.length > 1 && universe && i < universe.nodes.length && found.length < 8; i++) {
+    if (universe.nodes[i].name.toLowerCase().includes(q)) found.push(i);
+  }
+  $('results').replaceChildren(...found.map((i) => {
+    const button = document.createElement('button');
+    button.className = 'link';
+    button.textContent = universe.nodes[i].name;
+    button.onclick = () => { $('results').replaceChildren(); select(i); };
+    return button;
+  }));
+}
+$('search').addEventListener('input', (e) => search(e.target.value));
+
+function overview() {
+  clearSelection();
+  if (!galaxy) return;
+  if (timelineOn) galaxy.group.quaternion.identity();
+  else galaxy.group.quaternion.copy(TILT);
+  flight = { position: HOME.clone(), scale: 1 };
+}
+
+function setView(timeline) {
+  timelineOn = timeline;
+  $('view').textContent = timeline ? 'Galaxy' : 'Timeline';
+  galaxy?.setTimeline(timeline);
+  overview();
+  showXrButton();
+}
+$('view').addEventListener('click', () => setView(!timelineOn));
+
+function showXrButton() {
+  if (xrButton) discard(xrButton);
+  xrButton = null;
+  if (!renderer.xr.isPresenting) return;
+  xrButton = label([timelineOn ? 'Show galaxy' : 'Show timeline'], { height: 0.04, back: 'rgba(40,52,100,0.9)' });
+  xrButton.position.set(0, 0.62, -0.85);
+  scene.add(xrButton);
+}
+$('overview').addEventListener('click', overview);
+
+// ---- desktop: drag turns, wheel zooms, click selects ----
+const raycaster = new THREE.Raycaster();
+let drag = null;
+const canvas = renderer.domElement;
+canvas.addEventListener('pointerdown', (e) => {
+  drag = { x: e.clientX, y: e.clientY, travel: 0 };
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (!drag || !galaxy) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  drag.travel += Math.abs(dx) + Math.abs(dy);
+  drag.x = e.clientX;
+  drag.y = e.clientY;
+  if (drag.travel < 5) return;
+  flight = null;
+  // Turn about the selected star, or the middle of the universe.
+  const pivot = selected >= 0 ? worldOf(selected) : galaxy.group.position.clone();
+  const turn = new THREE.Quaternion().setFromEuler(new THREE.Euler(dy * 0.005, dx * 0.005, 0));
+  galaxy.group.position.sub(pivot).applyQuaternion(turn).add(pivot);
+  galaxy.group.quaternion.premultiply(turn);
+});
+canvas.addEventListener('pointerup', (e) => {
+  if (drag && drag.travel < 5 && galaxy) {
+    raycaster.setFromCamera(new THREE.Vector2((e.clientX / innerWidth) * 2 - 1, 1 - (e.clientY / innerHeight) * 2), camera);
+    const hit = galaxy.pick(raycaster.ray);
+    hit >= 0 ? select(hit) : clearSelection();
+  }
+  drag = null;
+});
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  if (!galaxy) return;
+  flight = null;
+  raycaster.setFromCamera(new THREE.Vector2((e.clientX / innerWidth) * 2 - 1, 1 - (e.clientY / innerHeight) * 2), camera);
+  const pivot = selected >= 0 ? worldOf(selected) : raycaster.ray.at(camera.position.distanceTo(HOME), new THREE.Vector3());
+  const next = THREE.MathUtils.clamp(galaxy.group.scale.x * Math.exp(-e.deltaY * 0.0012), 0.2, 30);
+  galaxy.group.position.sub(pivot).multiplyScalar(next / galaxy.group.scale.x).add(pivot);
+  galaxy.group.scale.setScalar(next);
+}, { passive: false });
+// Desktop only: keep the middle of the universe clear of the side panel.
+function frameView() {
+  if (renderer.xr.isPresenting) return;
+  camera.aspect = innerWidth / innerHeight;
+  if (innerWidth > 700) camera.setViewOffset(innerWidth, innerHeight, -150, 0, innerWidth, innerHeight);
+  else camera.clearViewOffset();
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+}
+addEventListener('resize', frameView);
+frameView();
+
+const updateControls = createControls({
+  renderer,
+  scene,
+  getUniverse: () => galaxy?.group,
+  onSelect: (ray) => {
+    if (!galaxy) return;
+    if (xrButton) {
+      raycaster.ray.copy(ray);
+      raycaster.camera = renderer.xr.getCamera();
+      if (raycaster.intersectObject(xrButton).length) return setView(!timelineOn);
+    }
+    const hit = galaxy.pick(ray);
+    hit >= 0 ? select(hit) : clearSelection();
+  },
+});
+
+// ---- frame ----
+let stats = null, frames = 0, since = 0, last = 0;
+
+function readout(fps) {
+  const line = `${fps} fps · ${renderer.info.render.calls} draw calls${fileDate ? ` · export ${fileDate}` : ''}`;
+  $('fps').textContent = line;
+  if (stats) discard(stats);
+  stats = null;
+  if (renderer.xr.isPresenting) {
+    stats = label([line], { height: 0.016, color: '#9aa5c4' });
+    stats.position.set(0, 0.75, -0.9);
+    scene.add(stats);
+  }
+}
+
+const at = new THREE.Vector3();
+let wasMoving = false;
+function frame(time) {
+  const delta = Math.min((time - last) / 1000, 0.1);
+  last = time;
+  if (updateControls(delta)) flight = null;
+
+  if (galaxy) {
+    const group = galaxy.group;
+    if (flight) {
+      const k = 1 - Math.exp(-delta * 5);
+      group.position.lerp(flight.position, k);
+      group.scale.setScalar(THREE.MathUtils.lerp(group.scale.x, flight.scale, k));
+      if (group.position.distanceTo(flight.position) < 0.002) flight = null;
+    }
+    group.updateMatrixWorld();
+    const view = renderer.xr.isPresenting ? renderer.xr.getCamera().cameras[0] : null;
+    galaxy.uniforms.height.value = view?.viewport?.height ?? renderer.domElement.height;
+    galaxy.uniforms.zoom.value = group.scale.x;
+    // Selection lines are drawn once, so redraw them when the layouts have finished moving.
+    const moving = galaxy.update(delta);
+    if (moving) wasMoving = true;
+    else if (wasMoving) { wasMoving = false; if (selected >= 0) select(selected); }
+    for (const n of names) { n.sprite.visible = !timelineOn; group.localToWorld(n.sprite.position.copy(n.at)); }
+    for (const l of timeLabels) { l.sprite.visible = timelineOn; group.localToWorld(l.sprite.position.copy(l.at)); }
+    for (const o of overlay) if (o.node !== undefined) o.object.position.copy(worldOf(o.node, at));
+  }
+
+  renderer.render(scene, camera);
+  frames++;
+  if (time - since >= 1000) {
+    readout(Math.round((frames * 1000) / (time - since)));
+    frames = 0;
+    since = time;
+  }
+}
+renderer.setAnimationLoop(frame);
 
 // ---- data ----
+// Which people to leave out is personal, so it is a setting on this device and not in the code.
+const DOMAINS = 'hiddenEmailDomains';
+const hiddenDomains = () => (localStorage.getItem(DOMAINS) ?? '').split(/[\s,;]+/).filter(Boolean);
+let loaded = null; // arguments of the last successful load, to redraw after a setting changes
+
 function parse(file) {
   return new Promise((resolve, reject) => {
     const worker = new Worker('./worker.js', { type: 'module' });
     worker.onmessage = ({ data }) => {
       worker.terminate();
-      data.error ? reject(new Error(data.error)) : resolve(data.stats);
+      data.error ? reject(new Error(data.error)) : resolve(data.universe);
     };
     worker.onerror = () => { worker.terminate(); reject(new Error('Could not read the file.')); };
-    worker.postMessage(file);
+    worker.postMessage({ file, emailDomains: hiddenDomains() });
   });
 }
 
-async function show(file, save, source = '') {
+async function show(file, save, source = '', date = file.lastModified) {
   $('data').textContent = 'Reading…';
+  let data;
   try {
-    stats = await parse(file);
+    data = await parse(file);
   } catch (error) {
     $('data').textContent = error.message;
     return;
   }
+  fileDate = date ? new Date(date).toLocaleDateString() : '';
+  build(data);
+  loaded = [file, false, source, date];
   let note = source || 'Stored on this device.';
   if (save) {
     try { await saveExport(file); } catch { note = `${source} Could not be stored on this device.`.trim(); }
   }
-  $('data').textContent =
-    `${stats.nodes} nodes, ${stats.links} child links, ${stats.supertags} supertags ` +
-    `(${stats.records} records, read in ${stats.ms} ms). ${note}`;
-  drawPanel();
+  $('data').textContent = `${data.nodes.length} stars, ${data.edges.length} links, ${data.ignored} items left out, including ${data.people} people by email domain (${data.ms} ms). ${note}`;
 }
+
+$('domains').value = localStorage.getItem(DOMAINS) ?? '';
+$('domains').addEventListener('change', (e) => {
+  localStorage.setItem(DOMAINS, e.target.value.trim());
+  if (loaded) show(...loaded);
+});
 
 $('file').addEventListener('change', (e) => e.target.files[0] && show(e.target.files[0], true));
 $('forget').addEventListener('click', async () => {
   await forgetExport();
-  stats = null;
-  $('file').value = '';
-  $('data').textContent = 'Removed from this device.';
-  drawPanel();
+  localStorage.removeItem(DOMAINS);
+  location.reload();
 });
 
-// ---- scene ----
-const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
-renderer.setSize(innerWidth, innerHeight);
-renderer.xr.enabled = true;
-renderer.xr.setReferenceSpaceType('local-floor');
-document.body.appendChild(renderer.domElement);
-
-const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 50);
-
-const canvas = document.createElement('canvas');
-canvas.width = 1024;
-canvas.height = 512;
-const texture = new THREE.CanvasTexture(canvas);
-texture.colorSpace = THREE.SRGBColorSpace;
-const panel = new THREE.Mesh(
-  new THREE.PlaneGeometry(0.8, 0.4),
-  new THREE.MeshBasicMaterial({ map: texture })
-);
-panel.position.set(0, 1.4, -1);
-const marker = new THREE.Mesh(
-  new THREE.IcosahedronGeometry(0.06),
-  new THREE.MeshBasicMaterial({ color: 0x6ee7b7, wireframe: true })
-);
-marker.position.set(0, 1.08, -1);
-scene.add(panel, marker);
-
-let fps = 0, frames = 0, since = 0;
-
-function inputs() {
-  const sources = [...(renderer.xr.getSession()?.inputSources ?? [])];
-  return sources.map((s) => `${s.handedness} ${s.hand ? 'hand' : 'controller'}`).join(', ') || 'none';
-}
-
-function drawPanel() {
-  const g = canvas.getContext('2d');
-  g.fillStyle = '#10141c';
-  g.fillRect(0, 0, canvas.width, canvas.height);
-  g.fillStyle = '#e8ecf4';
-  g.font = '44px system-ui, sans-serif';
-  const lines = [
-    stats ? `${stats.nodes} nodes, ${stats.links} links` : 'No export loaded',
-    stats ? `${stats.supertags} supertags` : 'Load one before entering',
-    `Mode: ${mode ?? 'not in XR'}`,
-    `Input: ${inputs()}`,
-    `Frames per second: ${fps || '…'}`,
-  ];
-  lines.forEach((line, i) => g.fillText(line, 48, 90 + i * 88));
-  texture.needsUpdate = true;
-}
-
-function frame(time) {
-  marker.rotation.y = time / 1000;
-  frames++;
-  if (time - since >= 1000) {
-    fps = Math.round((frames * 1000) / (time - since));
-    frames = 0;
-    since = time;
-    drawPanel();
+// A self-hosted server offers the export at data/latest.json. On GitHub Pages
+// there is none, so the copy stored on this device (or the file picker) is used.
+async function loadAutomatically() {
+  $('data').textContent = 'Looking for your export…';
+  try {
+    const response = await fetch('./data/latest.json', { cache: 'no-cache' });
+    if (response.ok) {
+      const date = response.headers.get('Last-Modified');
+      return await show(await response.blob(), true, 'From your server.', date);
+    }
+  } catch {
+    // Server not reachable: fall back to the stored copy.
   }
-  renderer.render(scene, camera);
+  const file = await loadExport().catch(() => null);
+  if (file) return show(file, false);
+  $('data').textContent = 'No export loaded.';
 }
 
 // ---- XR ----
@@ -120,14 +397,19 @@ async function enter(sessionMode) {
       requiredFeatures: ['local-floor'],
       optionalFeatures: ['hand-tracking'],
     });
-    mode = sessionMode === 'immersive-ar' ? 'passthrough (AR)' : 'VR';
+    const passthrough = sessionMode === 'immersive-ar';
+    scene.background = passthrough ? null : SPACE;
+    dust.visible = !passthrough;
     session.addEventListener('end', () => {
-      mode = null;
-      renderer.setAnimationLoop(null);
+      scene.background = SPACE;
+      dust.visible = true;
       setButtons(false);
+      showXrButton();
+      overview();
     });
     await renderer.xr.setSession(session);
-    renderer.setAnimationLoop(frame);
+    showXrButton();
+    overview();
   } catch (error) {
     setButtons(false);
     $('xr').textContent = `Could not start XR: ${error.message}`;
@@ -137,39 +419,17 @@ async function enter(sessionMode) {
 async function setupXR() {
   if (!window.isSecureContext) return 'Not a secure page: open it over HTTPS or localhost.';
   if (!navigator.xr) return 'This browser has no WebXR.';
-  const supported = [];
-  for (const [sessionMode, label] of [['immersive-ar', 'Enter passthrough'], ['immersive-vr', 'Enter VR']]) {
+  for (const [sessionMode, text] of [['immersive-vr', 'Enter VR'], ['immersive-ar', 'Enter passthrough']]) {
     if (!(await navigator.xr.isSessionSupported(sessionMode).catch(() => false))) continue;
     const button = document.createElement('button');
-    button.textContent = label;
+    button.textContent = text;
     button.onclick = () => enter(sessionMode);
     $('modes').append(button);
-    supported.push(sessionMode);
   }
-  return supported.length
-    ? `Secure page, ${supported.join(' and ')} supported.`
-    : 'Secure page, but no immersive mode on this device.';
+  return $('modes').children.length
+    ? 'In the headset: trigger or pinch selects a star, hold and move drags, two hands zoom and turn.'
+    : 'Drag to turn, scroll to zoom, click a star.';
 }
 
 setupXR().then((text) => { $('xr').textContent = text; });
-drawPanel();
-// A self-hosted server offers the export at data/latest.json. On GitHub Pages
-// there is none, so the copy stored on this device (or the file picker) is used.
-async function loadAutomatically() {
-  $('data').textContent = 'Looking for your export…';
-  try {
-    const response = await fetch('./data/latest.json', { cache: 'no-cache' });
-    if (response.ok) {
-      const date = response.headers.get('Last-Modified');
-      const note = date ? `From your server, file dated ${new Date(date).toLocaleString()}.` : 'From your server.';
-      return await show(await response.blob(), true, note);
-    }
-  } catch {
-    // Server not reachable: fall back to the stored copy.
-  }
-  const file = await loadExport().catch(() => null);
-  if (file) return show(file, false);
-  $('data').textContent = 'No export loaded.';
-}
-
 loadAutomatically();

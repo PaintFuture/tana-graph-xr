@@ -30,7 +30,7 @@ if [ "$MODE" = duckdns ]; then
   [[ "$NAME" =~ ^[a-z0-9-]+$ && "$TOKEN" =~ ^[A-Za-z0-9-]+$ ]] || { echo "Check the name and token."; exit 1; }
 fi
 read -rsp "Choose a password for the page (user name is 'tana'): " PASSWORD; echo
-[ ${#PASSWORD} -ge 8 ] || { echo "The password needs 8+ characters."; exit 1; }
+[ ${#PASSWORD} -ge 4 ] || { echo "The password needs 4+ characters."; exit 1; }
 
 case "$(uname -m)" in
   aarch64) ARCH=arm64 ;;
@@ -71,6 +71,10 @@ cat > /etc/tana-graph-xr/Caddyfile <<CADDY
 	admin off
 	auto_https disable_redirects
 	skip_install_trust
+	servers {
+		# HTTP/3 made the PICO browser fail with ERR_SSL_PROTOCOL_ERROR
+		protocols h1 h2
+	}
 }
 
 $SITE {
