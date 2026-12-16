@@ -14,23 +14,22 @@ export function createControls({ renderer, scene, getUniverse, onSelect }) {
     );
     controller.add(beam);
     scene.add(controller);
-    const hand = { controller, held: false, since: 0, travel: 0, last: new THREE.Vector3() };
+    const hand = { controller, connected: false, held: false, since: 0, travel: 0, last: new THREE.Vector3() };
     const start = () => {
       hand.held = true;
       hand.since = performance.now();
       hand.travel = 0;
       controller.getWorldPosition(hand.last);
     };
+    controller.addEventListener('connected', () => { hand.connected = true; });
+    controller.addEventListener('disconnected', () => { hand.connected = false; hand.held = false; });
     controller.addEventListener('selectstart', start);
     controller.addEventListener('squeezestart', start);
     controller.addEventListener('squeezeend', () => { hand.held = false; });
     controller.addEventListener('selectend', () => {
       hand.held = false;
       if (performance.now() - hand.since > 600 || hand.travel > 0.03) return;
-      const ray = new THREE.Ray();
-      controller.getWorldPosition(ray.origin);
-      ray.direction.set(0, 0, -1).applyQuaternion(controller.getWorldQuaternion(new THREE.Quaternion()));
-      onSelect(ray);
+      onSelect(rayOf(controller));
     });
     return hand;
   });
@@ -44,7 +43,14 @@ export function createControls({ renderer, scene, getUniverse, onSelect }) {
     universe.scale.setScalar(next);
   }
 
-  return function update(delta) {
+  const rayOf = (controller) => {
+    const ray = new THREE.Ray();
+    controller.getWorldPosition(ray.origin);
+    ray.direction.set(0, 0, -1).applyQuaternion(controller.getWorldQuaternion(new THREE.Quaternion()));
+    return ray;
+  };
+
+  function update(delta) {
     const universe = getUniverse();
     const session = renderer.xr.getSession();
     if (!universe || !session) return false;
@@ -83,5 +89,12 @@ export function createControls({ renderer, scene, getUniverse, onSelect }) {
       moved = true;
     }
     return moved;
+  }
+
+  // The ray of the hand used last, for showing what it points at.
+  update.pointer = () => {
+    const active = hands.filter((h) => h.connected && !h.held).sort((a, b) => b.since - a.since)[0];
+    return active ? rayOf(active.controller) : null;
   };
+  return update;
 }

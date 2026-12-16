@@ -39,11 +39,17 @@ let overlay = [];    // highlight lines and labels of the selection
 let names = [];      // galaxy name labels
 let timeLabels = []; // year and strand labels of the timeline
 let timelineOn = false;
-let xrButton = null; // the view switch inside the headset
+let xrButtons = [];  // the controls inside the headset
+let buttonsPlaced = true;
+let history = [];    // stars visited, for "Back"
+let hover = null;    // name of the star being pointed at
+let hovered = -1;
 let fileDate = '';
 
 function build(data) {
   clearSelection();
+  history = [];
+  showHover(-1);
   if (galaxy) discard(galaxy.group);
   names.forEach((n) => discard(n.sprite));
   universe = data;
@@ -80,7 +86,8 @@ function clearSelection() {
   $('card').hidden = true;
 }
 
-function select(i) {
+function select(i, remember = true) {
+  if (remember && selected >= 0 && selected !== i) history.push(selected);
   clearSelection();
   if (i < 0) return;
   selected = i;
@@ -169,12 +176,28 @@ function search(text) {
 }
 $('search').addEventListener('input', (e) => search(e.target.value));
 
+// Where the universe sits: in front of the viewer and a little below eye level.
+function placeHome() {
+  if (!renderer.xr.isPresenting) return HOME.clone();
+  const view = renderer.xr.getCamera();
+  const eye = view.getWorldPosition(new THREE.Vector3());
+  const ahead = view.getWorldDirection(new THREE.Vector3()).setY(0).normalize();
+  return eye.addScaledVector(ahead, 1.55).add(new THREE.Vector3(0, -0.4, 0));
+}
+
 function overview() {
   clearSelection();
   if (!galaxy) return;
   if (timelineOn) galaxy.group.quaternion.identity();
   else galaxy.group.quaternion.copy(TILT);
-  flight = { position: HOME.clone(), scale: 1 };
+  const position = placeHome();
+  // Turn it to face the viewer.
+  if (renderer.xr.isPresenting) {
+    const eye = renderer.xr.getCamera().getWorldPosition(new THREE.Vector3());
+    const yaw = Math.atan2(eye.x - position.x, eye.z - position.z);
+    galaxy.group.quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw));
+  }
+  flight = { position, scale: 1 };
 }
 
 function setView(timeline) {
@@ -187,12 +210,40 @@ function setView(timeline) {
 $('view').addEventListener('click', () => setView(!timelineOn));
 
 function showXrButton() {
-  if (xrButton) discard(xrButton);
-  xrButton = null;
+  xrButtons.forEach((b) => discard(b.sprite));
+  xrButtons = [];
   if (!renderer.xr.isPresenting) return;
-  xrButton = label([timelineOn ? 'Show galaxy' : 'Show timeline'], { height: 0.04, back: 'rgba(40,52,100,0.9)' });
-  xrButton.position.set(0, 0.62, -0.85);
-  scene.add(xrButton);
+  xrButtons = [
+    { text: 'Back', run: back },
+    { text: 'Overview', run: overview },
+    { text: timelineOn ? 'Show galaxy' : 'Show timeline', run: () => setView(!timelineOn) },
+  ].map(({ text, run }) => {
+    const sprite = label([text], { height: 0.038, back: 'rgba(40,52,100,0.9)' });
+    scene.add(sprite);
+    return { sprite, run };
+  });
+  buttonsPlaced = false;
+}
+
+// Once the headset reports a pose, put the universe and buttons where this viewer is.
+function placeButtons() {
+  const view = renderer.xr.getCamera();
+  const eye = view.getWorldPosition(new THREE.Vector3());
+  if (eye.lengthSq() === 0) return;
+  const ahead = view.getWorldDirection(new THREE.Vector3()).setY(0).normalize();
+  const right = new THREE.Vector3(-ahead.z, 0, ahead.x);
+  xrButtons.forEach((b, i) => {
+    b.sprite.position.copy(eye).addScaledVector(ahead, 0.8).addScaledVector(right, (i - 1) * 0.24);
+    b.sprite.position.y = eye.y - 0.55;
+  });
+  buttonsPlaced = true;
+  overview();
+}
+
+function back() {
+  const previous = history.pop();
+  if (previous === undefined) return overview();
+  select(previous, false);
 }
 $('overview').addEventListener('click', overview);
 
@@ -254,15 +305,25 @@ const updateControls = createControls({
   getUniverse: () => galaxy?.group,
   onSelect: (ray) => {
     if (!galaxy) return;
-    if (xrButton) {
-      raycaster.ray.copy(ray);
-      raycaster.camera = renderer.xr.getCamera();
-      if (raycaster.intersectObject(xrButton).length) return setView(!timelineOn);
-    }
+    raycaster.ray.copy(ray);
+    raycaster.camera = renderer.xr.getCamera();
+    const button = xrButtons.find((b) => raycaster.intersectObject(b.sprite).length);
+    if (button) return button.run();
     const hit = galaxy.pick(ray);
     hit >= 0 ? select(hit) : clearSelection();
   },
 });
+
+// Show the name of the star a controller, hand or mouse points at, before it is selected.
+function showHover(i) {
+  if (i === hovered) return;
+  hovered = i;
+  if (hover) discard(hover);
+  hover = null;
+  if (i < 0 || !galaxy) return;
+  hover = label([universe.nodes[i].name], { height: 0.018, back: 'rgba(40,52,100,0.9)' });
+  scene.add(hover);
+}
 
 // ---- frame ----
 let stats = null, frames = 0, since = 0, last = 0;
@@ -281,6 +342,7 @@ function readout(fps) {
 
 const at = new THREE.Vector3();
 let wasMoving = false;
+let pointed = 0;
 function frame(time) {
   const delta = Math.min((time - last) / 1000, 0.1);
   last = time;
@@ -306,6 +368,14 @@ function frame(time) {
     for (const l of timeLabels) { l.sprite.visible = timelineOn; group.localToWorld(l.sprite.position.copy(l.at)); }
     for (const o of overlay) if (o.node !== undefined) o.object.position.copy(worldOf(o.node, at));
   }
+
+  if (!buttonsPlaced && renderer.xr.isPresenting) placeButtons();
+  if (galaxy && time - pointed > 100) {
+    pointed = time;
+    const ray = renderer.xr.isPresenting ? updateControls.pointer() : null;
+    if (renderer.xr.isPresenting) showHover(ray ? galaxy.pick(ray) : -1);
+  }
+  if (hover && hovered >= 0) hover.position.copy(worldOf(hovered, at)).y += 0.035;
 
   renderer.render(scene, camera);
   frames++;
@@ -342,7 +412,7 @@ async function show(file, save, source = '', date = file.lastModified) {
     data = await parse(file);
   } catch (error) {
     $('data').textContent = error.message;
-    return;
+    return false;
   }
   fileDate = date ? new Date(date).toLocaleDateString() : '';
   build(data);
@@ -351,7 +421,8 @@ async function show(file, save, source = '', date = file.lastModified) {
   if (save) {
     try { await saveExport(file); } catch { note = `${source} Could not be stored on this device.`.trim(); }
   }
-  $('data').textContent = `${data.nodes.length} stars, ${data.edges.length} links, ${data.ignored} items left out, including ${data.people} people by email domain (${data.ms} ms). ${note}`;
+  $('data').textContent = `${data.nodes.length} stars, ${data.edges.length} links, ${data.ignored} items left out${data.people ? `, including ${data.people} people by email domain` : ''} (${data.ms} ms). ${note}`;
+  return true;
 }
 
 $('domains').value = localStorage.getItem(DOMAINS) ?? '';
@@ -371,18 +442,20 @@ $('forget').addEventListener('click', async () => {
 // there is none, so the copy stored on this device (or the file picker) is used.
 async function loadAutomatically() {
   $('data').textContent = 'Looking for your export…';
+  let problem = '';
   try {
     const response = await fetch('./data/latest.json', { cache: 'no-cache' });
     if (response.ok) {
       const date = response.headers.get('Last-Modified');
-      return await show(await response.blob(), true, 'From your server.', date);
+      if (await show(await response.blob(), true, 'From your server.', date)) return;
+      problem = 'The export on your server could not be read.';
     }
   } catch {
     // Server not reachable: fall back to the stored copy.
   }
   const file = await loadExport().catch(() => null);
-  if (file) return show(file, false);
-  $('data').textContent = 'No export loaded.';
+  if (file && await show(file, false, `${problem} Showing the copy stored on this device.`.trim())) return;
+  $('data').textContent = problem || 'No export loaded.';
 }
 
 // ---- XR ----
