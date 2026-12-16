@@ -1,0 +1,148 @@
+import * as THREE from './vendor/three.module.js';
+import { saveExport, loadExport, forgetExport } from './store.js';
+
+const $ = (id) => document.getElementById(id);
+let stats = null;
+let mode = null;
+
+// ---- data ----
+function parse(file) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker('./worker.js', { type: 'module' });
+    worker.onmessage = ({ data }) => {
+      worker.terminate();
+      data.error ? reject(new Error(data.error)) : resolve(data.stats);
+    };
+    worker.onerror = () => { worker.terminate(); reject(new Error('Could not read the file.')); };
+    worker.postMessage(file);
+  });
+}
+
+async function show(file, save) {
+  $('data').textContent = 'Reading…';
+  try {
+    stats = await parse(file);
+  } catch (error) {
+    $('data').textContent = error.message;
+    return;
+  }
+  let note = 'Stored on this device.';
+  if (save) {
+    try { await saveExport(file); } catch { note = 'Could not be stored; pick it again next time.'; }
+  }
+  $('data').textContent =
+    `${stats.nodes} nodes, ${stats.links} child links, ${stats.supertags} supertags ` +
+    `(${stats.records} records, read in ${stats.ms} ms). ${note}`;
+  drawPanel();
+}
+
+$('file').addEventListener('change', (e) => e.target.files[0] && show(e.target.files[0], true));
+$('forget').addEventListener('click', async () => {
+  await forgetExport();
+  stats = null;
+  $('file').value = '';
+  $('data').textContent = 'Removed from this device.';
+  drawPanel();
+});
+
+// ---- scene ----
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 50);
+
+const canvas = document.createElement('canvas');
+canvas.width = 1024;
+canvas.height = 512;
+const texture = new THREE.CanvasTexture(canvas);
+texture.colorSpace = THREE.SRGBColorSpace;
+const panel = new THREE.Mesh(
+  new THREE.PlaneGeometry(0.8, 0.4),
+  new THREE.MeshBasicMaterial({ map: texture })
+);
+panel.position.set(0, 1.4, -1);
+const marker = new THREE.Mesh(
+  new THREE.IcosahedronGeometry(0.06),
+  new THREE.MeshBasicMaterial({ color: 0x6ee7b7, wireframe: true })
+);
+marker.position.set(0, 1.08, -1);
+scene.add(panel, marker);
+
+let fps = 0, frames = 0, since = 0;
+
+function inputs() {
+  const sources = [...(renderer.xr.getSession()?.inputSources ?? [])];
+  return sources.map((s) => `${s.handedness} ${s.hand ? 'hand' : 'controller'}`).join(', ') || 'none';
+}
+
+function drawPanel() {
+  const g = canvas.getContext('2d');
+  g.fillStyle = '#10141c';
+  g.fillRect(0, 0, canvas.width, canvas.height);
+  g.fillStyle = '#e8ecf4';
+  g.font = '44px system-ui, sans-serif';
+  const lines = [
+    stats ? `${stats.nodes} nodes, ${stats.links} links` : 'No export loaded',
+    stats ? `${stats.supertags} supertags` : 'Load one before entering',
+    `Mode: ${mode ?? 'not in XR'}`,
+    `Input: ${inputs()}`,
+    `Frames per second: ${fps || '…'}`,
+  ];
+  lines.forEach((line, i) => g.fillText(line, 48, 90 + i * 88));
+  texture.needsUpdate = true;
+}
+
+function frame(time) {
+  marker.rotation.y = time / 1000;
+  frames++;
+  if (time - since >= 1000) {
+    fps = Math.round((frames * 1000) / (time - since));
+    frames = 0;
+    since = time;
+    drawPanel();
+  }
+  renderer.render(scene, camera);
+}
+
+// ---- XR ----
+async function enter(sessionMode) {
+  try {
+    const session = await navigator.xr.requestSession(sessionMode, {
+      requiredFeatures: ['local-floor'],
+      optionalFeatures: ['hand-tracking'],
+    });
+    mode = sessionMode === 'immersive-ar' ? 'passthrough (AR)' : 'VR';
+    session.addEventListener('end', () => {
+      mode = null;
+      renderer.setAnimationLoop(null);
+      $('enter').disabled = false;
+    });
+    $('enter').disabled = true;
+    await renderer.xr.setSession(session);
+    renderer.setAnimationLoop(frame);
+  } catch (error) {
+    $('xr').textContent = `Could not start XR: ${error.message}`;
+  }
+}
+
+async function setupXR() {
+  if (!window.isSecureContext) return 'Not a secure page: open it over HTTPS or localhost.';
+  if (!navigator.xr) return 'This browser has no WebXR.';
+  for (const [sessionMode, label] of [['immersive-ar', 'Enter passthrough'], ['immersive-vr', 'Enter VR']]) {
+    if (await navigator.xr.isSessionSupported(sessionMode).catch(() => false)) {
+      $('enter').textContent = label;
+      $('enter').disabled = false;
+      $('enter').onclick = () => enter(sessionMode);
+      return `Secure page, ${sessionMode} supported.`;
+    }
+  }
+  return 'Secure page, but no immersive mode on this device.';
+}
+
+setupXR().then((text) => { $('xr').textContent = text; });
+drawPanel();
+loadExport().then((file) => file && show(file, false)).catch(() => {});

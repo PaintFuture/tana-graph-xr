@@ -1,0 +1,7 @@
+:root { color-scheme: dark; }
+body { margin: 0; background: #10141c; color: #e8ecf4; font: 18px/1.5 system-ui, sans-serif; }
+main { max-width: 34rem; margin: 0 auto; padding: 2rem 1rem; }
+label { display: block; font-weight: 600; }
+input, button { font: inherit; margin: 0.5rem 0.5rem 0.5rem 0; }
+button { padding: 0.6rem 1.2rem; }
+canvas { display: none; }
