@@ -36,9 +36,9 @@ let galaxy = null;   // its drawing
 let selected = -1;
 let flight = null;   // where the camera is heading
 let overlay = [];    // highlight lines and labels of the selection
-let names = [];      // galaxy name labels
-let timeLabels = []; // year and strand labels of the timeline
-let timelineOn = false;
+let labels = { galaxy: [], life: [], timeline: [] }; // text that goes with each view
+const VIEWS = [['galaxy', 'Galaxy'], ['life', 'Life map'], ['timeline', 'Timeline']];
+let viewName = 'galaxy';
 let xrButtons = [];  // the controls inside the headset
 let buttonsPlaced = true;
 let history = [];    // stars visited, for "Back"
@@ -51,27 +51,37 @@ function build(data) {
   history = [];
   showHover(-1);
   if (galaxy) discard(galaxy.group);
-  names.forEach((n) => discard(n.sprite));
+  Object.values(labels).flat().forEach((l) => discard(l.sprite));
   universe = data;
   galaxy = createGalaxy(data);
   galaxy.group.position.copy(HOME);
   galaxy.group.quaternion.copy(TILT);
   scene.add(galaxy.group);
-  names = data.galaxies.filter((g) => g.count >= 60).map((g) => {
-    const sprite = label([g.name], { height: 0.04, back: null, color: '#cdd6f4' });
-    scene.add(sprite);
-    return { sprite, at: new THREE.Vector3(g.center[0], g.center[1] + g.radius * 0.35, g.center[2]) };
-  });
-  timeLabels.forEach((l) => discard(l.sprite));
-  timeLabels = [
-    ...data.time.marks.filter((m) => m.text).map((m) => ({ text: m.text, at: [m.x, -0.57, 0], color: '#cdd6f4', height: 0.045 })),
-    ...data.time.lanes.map((l) => ({ text: `#${l.tag}`, at: l.at, color: galaxy.tagColors.get(l.tag) ?? '#cdd6f4', height: 0.028 })),
-  ].map(({ text, at, color, height }) => {
+  const make = (list) => list.map(({ text, at, color = '#cdd6f4', height }) => {
     const sprite = label([text], { height, back: null, color });
     scene.add(sprite);
     return { sprite, at: new THREE.Vector3(...at) };
   });
-  galaxy.setTimeline(timelineOn);
+  const STATUS = { ongoing: '#ffffff', '': '#cdd6f4', 'someday/maybe': '#9aa5c4', finished: '#7d88aa', dropped: '#5d6785' };
+  labels = {
+    galaxy: make(data.galaxies.filter((g) => g.count >= 60).map((g) => ({
+      text: g.name, at: [g.center[0], g.center[1] + g.radius * 0.35, g.center[2]], height: 0.04,
+    }))),
+    life: make([
+      ...data.life.areas.map((a, i) => ({
+        text: a.name, at: [a.center[0], a.center[1] + a.radius * 0.7, a.center[2]], height: 0.05,
+        color: `#${galaxy.areaColors[i].clone().convertLinearToSRGB().getHexString()}`,
+      })),
+      ...data.life.items.map((it) => ({
+        text: data.nodes[it.node].name, at: [it.at[0], it.at[1] + 0.02, it.at[2]], height: 0.016, color: STATUS[it.status],
+      })),
+    ]),
+    timeline: make([
+      ...data.time.marks.filter((m) => m.text).map((m) => ({ text: m.text, at: [m.x, -0.57, 0], height: 0.045 })),
+      ...data.time.lanes.map((l) => ({ text: `#${l.tag}`, at: l.at, color: galaxy.tagColors.get(l.tag) ?? '#cdd6f4', height: 0.028 })),
+    ]),
+  };
+  galaxy.setView(viewName);
   legend();
 }
 
@@ -188,7 +198,7 @@ function placeHome() {
 function overview() {
   clearSelection();
   if (!galaxy) return;
-  if (timelineOn) galaxy.group.quaternion.identity();
+  if (viewName === 'timeline') galaxy.group.quaternion.identity();
   else galaxy.group.quaternion.copy(TILT);
   const position = placeHome();
   // Turn it to face the viewer.
@@ -197,17 +207,23 @@ function overview() {
     const yaw = Math.atan2(eye.x - position.x, eye.z - position.z);
     galaxy.group.quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw));
   }
-  flight = { position, scale: 1 };
+  flight = { position, scale: viewName === 'life' ? 1.5 : 1 }; // the life map is compact
 }
 
-function setView(timeline) {
-  timelineOn = timeline;
-  $('view').textContent = timeline ? 'Galaxy' : 'Timeline';
-  galaxy?.setTimeline(timeline);
+function setView(name) {
+  viewName = name;
+  for (const button of $('views').children) button.classList.toggle('on', button.dataset.view === name);
+  galaxy?.setView(name);
   overview();
-  showXrButton();
 }
-$('view').addEventListener('click', () => setView(!timelineOn));
+$('views').replaceChildren(...VIEWS.map(([name, text]) => {
+  const button = document.createElement('button');
+  button.textContent = text;
+  button.dataset.view = name;
+  button.onclick = () => setView(name);
+  return button;
+}));
+$('views').firstChild.classList.add('on');
 
 function showXrButton() {
   xrButtons.forEach((b) => discard(b.sprite));
@@ -216,7 +232,7 @@ function showXrButton() {
   xrButtons = [
     { text: 'Back', run: back },
     { text: 'Overview', run: overview },
-    { text: timelineOn ? 'Show galaxy' : 'Show timeline', run: () => setView(!timelineOn) },
+    ...VIEWS.map(([name, text]) => ({ text, run: () => setView(name) })),
   ].map(({ text, run }) => {
     const sprite = label([text], { height: 0.038, back: 'rgba(40,52,100,0.9)' });
     scene.add(sprite);
@@ -233,7 +249,7 @@ function placeButtons() {
   const ahead = view.getWorldDirection(new THREE.Vector3()).setY(0).normalize();
   const right = new THREE.Vector3(-ahead.z, 0, ahead.x);
   xrButtons.forEach((b, i) => {
-    b.sprite.position.copy(eye).addScaledVector(ahead, 0.8).addScaledVector(right, (i - 1) * 0.24);
+    b.sprite.position.copy(eye).addScaledVector(ahead, 0.8).addScaledVector(right, (i - (xrButtons.length - 1) / 2) * 0.21);
     b.sprite.position.y = eye.y - 0.55;
   });
   buttonsPlaced = true;
@@ -364,8 +380,9 @@ function frame(time) {
     const moving = galaxy.update(delta);
     if (moving) wasMoving = true;
     else if (wasMoving) { wasMoving = false; if (selected >= 0) select(selected); }
-    for (const n of names) { n.sprite.visible = !timelineOn; group.localToWorld(n.sprite.position.copy(n.at)); }
-    for (const l of timeLabels) { l.sprite.visible = timelineOn; group.localToWorld(l.sprite.position.copy(l.at)); }
+    for (const [name, list] of Object.entries(labels)) {
+      for (const l of list) { l.sprite.visible = name === viewName; group.localToWorld(l.sprite.position.copy(l.at)); }
+    }
     for (const o of overlay) if (o.node !== undefined) o.object.position.copy(worldOf(o.node, at));
   }
 

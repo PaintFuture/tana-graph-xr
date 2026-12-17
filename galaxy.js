@@ -7,23 +7,27 @@ const TAG_COLORS = ['#ff9d6b', '#6be4ff', '#c59bff', '#7dffa8', '#ff7fb6', '#ffe
 const vertexShader = `
   attribute float size;
   attribute vec3 tint;
+  attribute float fade;
   uniform float zoom;
   uniform float height;
   varying vec3 vTint;
+  varying float vFade;
   void main() {
     vec4 mv = modelViewMatrix * vec4(position, 1.0);
     gl_Position = projectionMatrix * mv;
-    gl_PointSize = clamp(size * sqrt(zoom) * projectionMatrix[1][1] * height * 0.5 / -mv.z, 2.0, 64.0);
+    gl_PointSize = clamp(size * sqrt(zoom) * projectionMatrix[1][1] * height * 0.5 / -mv.z * (0.5 + 0.5 * fade), 2.0, 64.0);
     vTint = tint;
+    vFade = fade;
   }`;
 const fragmentShader = `
   varying vec3 vTint;
+  varying float vFade;
   void main() {
     float d = length(gl_PointCoord - 0.5) * 2.0;
     if (d > 1.0) discard;
     float core = smoothstep(0.38, 0.0, d);
     float glow = exp(-d * d * 4.0) * 0.55;
-    gl_FragColor = vec4(mix(vTint, vec3(1.0), core * 0.3), core + glow * 0.8);
+    gl_FragColor = vec4(mix(vTint, vec3(1.0), core * 0.3), (core + glow * 0.8) * vFade);
   }`;
 
 function glowTexture() {
@@ -79,7 +83,7 @@ export function discard(object) {
 }
 
 export function createGalaxy(universe) {
-  const { nodes, edges, positions, degree, galaxyOf, galaxies } = universe;
+  const { nodes, edges, positions, degree, galaxyOf, galaxies, life } = universe;
   const group = new THREE.Group();
 
   const counts = new Map();
@@ -98,10 +102,24 @@ export function createGalaxy(universe) {
     size[i] = Math.min(0.022, 0.0042 + 0.0016 * Math.sqrt(degree[i]) + (tagged ? 0.0018 : 0));
   });
 
+  // Life map: one colour per area. Stars outside it keep their own colour, only dimmer.
+  const areaColors = life.areas.map((a, i) => (a.none ? new THREE.Color('#8f99b8') : new THREE.Color().setHSL((0.08 + i * 0.381966) % 1, 0.85, 0.62)));
+  const lifeTint = tint.slice();
+  nodes.forEach((_, i) => { if (life.group[i] >= 0) areaColors[life.group[i]].clone().convertLinearToSRGB().toArray(lifeTint, i * 3); });
+  const flat = new Float32Array(nodes.length).fill(1);
+  const views = {
+    galaxy: { positions, tint, fade: flat },
+    life: { positions: life.positions, tint: lifeTint, fade: life.fade },
+    timeline: { positions: universe.time.positions, tint, fade: flat },
+  };
+
   const starGeometry = new THREE.BufferGeometry();
-  const current = positions.slice(); // what is on screen, between the two layouts
+  const current = positions.slice(); // what is on screen, between layouts
+  const shownTint = tint.slice();
+  const shownFade = flat.slice();
   starGeometry.setAttribute('position', new THREE.BufferAttribute(current, 3));
-  starGeometry.setAttribute('tint', new THREE.BufferAttribute(tint, 3));
+  starGeometry.setAttribute('tint', new THREE.BufferAttribute(shownTint, 3));
+  starGeometry.setAttribute('fade', new THREE.BufferAttribute(shownFade, 1));
   starGeometry.setAttribute('size', new THREE.BufferAttribute(size, 1));
   const uniforms = { zoom: { value: 1 }, height: { value: 1000 } };
   const stars = new THREE.Points(starGeometry, new THREE.ShaderMaterial({
@@ -124,12 +142,17 @@ export function createGalaxy(universe) {
   }));
   const drawFilaments = () => {
     childEdges.forEach((e, i) => {
+      // A link fades with its dimmer end, so the faint outer shell draws no lines.
+      const weakest = Math.min(shownFade[e.a], shownFade[e.b]), dim = weakest < 0.3 ? 0 : weakest * weakest;
       for (let k = 0; k < 3; k++) {
         lines[i * 6 + k] = current[e.a * 3 + k];
         lines[i * 6 + 3 + k] = current[e.b * 3 + k];
+        lineColors[i * 6 + k] = shownTint[e.a * 3 + k] * dim;
+        lineColors[i * 6 + 3 + k] = shownTint[e.b * 3 + k] * dim;
       }
     });
     lineGeometry.attributes.position.needsUpdate = true;
+    lineGeometry.attributes.color.needsUpdate = true;
   };
   drawFilaments();
   stars.frustumCulled = filaments.frustumCulled = false;
@@ -144,19 +167,20 @@ export function createGalaxy(universe) {
     new THREE.LineBasicMaterial({ color: 0x8892b8, transparent: true, opacity: 0 })
   );
   group.add(axis);
-  const nebulae = [];
+  const nebulae = { galaxy: [], life: [] };
 
   const texture = glowTexture();
-  galaxies.forEach((g, i) => {
-    if (g.count < 100) return;
-    const nebula = new THREE.Sprite(new THREE.SpriteMaterial({
-      map: texture, color: galaxyColors[i], transparent: true, opacity: 0.11, depthWrite: false, blending: THREE.AdditiveBlending,
+  const nebula = (color, center, radius, list) => {
+    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: texture, color, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending,
     }));
-    nebula.position.fromArray(g.center);
-    nebula.scale.setScalar(g.radius * 2.6);
-    group.add(nebula);
-    nebulae.push(nebula);
-  });
+    sprite.position.fromArray(center);
+    sprite.scale.setScalar(radius * 2.6);
+    group.add(sprite);
+    list.push(sprite);
+  };
+  galaxies.forEach((g, i) => g.count >= 100 && nebula(galaxyColors[i], g.center, g.radius, nebulae.galaxy));
+  life.areas.forEach((a, i) => nebula(areaColors[i], a.center, a.radius, nebulae.life));
 
   const neighbours = (i) => {
     const out = [];
@@ -185,21 +209,44 @@ export function createGalaxy(universe) {
     return best;
   };
 
-  // 0 = galaxy, 1 = timeline. Call every frame; it eases towards the target.
-  let mix = 0, target = 0;
-  const setTimeline = (on) => { target = on ? 1 : 0; };
+  // Layouts: 'galaxy', 'life' or 'timeline'. Call update every frame; it eases to the chosen one.
+  const OPACITY = {
+    galaxy: { filaments: 0.11, axis: 0, galaxy: 0.11, life: 0 },
+    life: { filaments: 0.09, axis: 0, galaxy: 0, life: 0.13 },
+    timeline: { filaments: 0.012, axis: 0.7, galaxy: 0, life: 0 },
+  };
+  const opacity = { ...OPACITY.galaxy };
+  const apply = () => {
+    filaments.material.opacity = opacity.filaments;
+    axis.material.opacity = opacity.axis;
+    nebulae.galaxy.forEach((s) => { s.material.opacity = opacity.galaxy; });
+    nebulae.life.forEach((s) => { s.material.opacity = opacity.life; });
+  };
+  apply();
+  let view = 'galaxy', progress = 1, start = null;
+  const setView = (name) => {
+    if (name === view) return;
+    start = { positions: current.slice(), tint: shownTint.slice(), fade: shownFade.slice(), opacity: { ...opacity } };
+    view = name;
+    progress = 0;
+  };
   const update = (delta) => {
-    if (mix === target) return false;
-    mix = target > mix ? Math.min(target, mix + delta / 1.4) : Math.max(target, mix - delta / 1.4);
-    const k = mix * mix * (3 - 2 * mix);
-    for (let i = 0; i < current.length; i++) current[i] = positions[i] + (universe.time.positions[i] - positions[i]) * k;
+    if (progress >= 1) return false;
+    progress = Math.min(1, progress + delta / 1.4);
+    const k = progress * progress * (3 - 2 * progress);
+    const to = views[view];
+    const mixInto = (out, from, goal) => { for (let i = 0; i < out.length; i++) out[i] = from[i] + (goal[i] - from[i]) * k; };
+    mixInto(current, start.positions, to.positions);
+    mixInto(shownTint, start.tint, to.tint);
+    mixInto(shownFade, start.fade, to.fade);
+    for (const key in opacity) opacity[key] = start.opacity[key] + (OPACITY[view][key] - start.opacity[key]) * k;
     starGeometry.attributes.position.needsUpdate = true;
+    starGeometry.attributes.tint.needsUpdate = true;
+    starGeometry.attributes.fade.needsUpdate = true;
     drawFilaments();
-    filaments.material.opacity = 0.11 * (1 - k) + 0.012 * k;
-    axis.material.opacity = 0.7 * k;
-    for (const n of nebulae) n.material.opacity = 0.11 * (1 - k);
+    apply();
     return true;
   };
 
-  return { group, uniforms, tagColors, neighbours, pick, current, setTimeline, update };
+  return { group, uniforms, tagColors, areaColors, neighbours, pick, current, setView, update };
 }

@@ -9,6 +9,7 @@ h1, h2 { margin: 0 0 6px; font-size: 1.1rem; }
 p { margin: 6px 0; }
 input, button { font: inherit; margin: 3px 4px 3px 0; }
 button { padding: 6px 12px; }
+button.on { background: #2a3566; color: #fff; }
 #search { width: 100%; box-sizing: border-box; }
 .link { display: block; width: 100%; text-align: left; margin: 2px 0; padding: 4px 8px; border: 0; border-radius: 6px;
   background: rgba(255, 255, 255, 0.07); color: inherit; cursor: pointer; }
