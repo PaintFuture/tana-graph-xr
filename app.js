@@ -2,6 +2,7 @@ import * as THREE from './vendor/three.module.js';
 import { saveExport, loadExport, forgetExport } from './store.js';
 import { createGalaxy, label, discard, LINK_COLORS } from './galaxy.js';
 import { createControls } from './controls.js';
+import { createBackdrop } from './backdrop.js';
 
 const $ = (id) => document.getElementById(id);
 const KINDS = ['child', 'field', 'reference'];
@@ -23,12 +24,8 @@ const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.02, 1
 camera.position.set(0, 1.7, 0.7);
 camera.lookAt(HOME);
 
-// Distant background stars (hidden in passthrough).
-const dust = new THREE.Points(
-  new THREE.BufferGeometry().setFromPoints(Array.from({ length: 900 }, () =>
-    new THREE.Vector3().randomDirection().multiplyScalar(25 + Math.random() * 20))),
-  new THREE.PointsMaterial({ color: 0x6f7896, size: 1.5, sizeAttenuation: false })
-);
+// The sky: nebula and stars (hidden in passthrough).
+const dust = createBackdrop();
 scene.add(dust);
 
 let universe = null; // data from the worker
@@ -364,6 +361,7 @@ function frame(time) {
   last = time;
   if (updateControls(delta)) flight = null;
 
+  dust.follow(galaxy?.group.quaternion, time / 1000);
   if (galaxy) {
     const group = galaxy.group;
     if (flight) {
