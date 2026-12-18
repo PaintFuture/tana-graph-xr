@@ -1,5 +1,5 @@
 // Headset: trigger or pinch selects, hold and move drags, two hands zoom and turn.
-// Left stick: left/right orbit, forward/back closer or further. Right stick: left/right orbit, up/down view from above or below.
+// Left stick: left/right strafe, forward/back closer or further. Right stick: left/right orbit, up/down view from above or below.
 // Both triggers together (or both grips) is a chord: onChord('trigger' | 'grip'). Pressing a stick calls onStick.
 // Sticks move around the focus (the selected star) when there is one.
 import * as THREE from './vendor/three.module.js';
@@ -192,9 +192,14 @@ export function createControls({ renderer, scene, getUniverse, onSelect, getPivo
       const camera = renderer.xr.getCamera();
       const pivot = getPivot?.() ?? camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(0.8).add(camera.getWorldPosition(new THREE.Vector3()));
       if (source.handedness === 'right') {
-        orbit(universe, pivot, dx * delta * 1.2, -dy * delta * 0.9);
+        orbit(universe, pivot, -dx * delta * 1.2, -dy * delta * 0.9);
       } else {
-        orbit(universe, pivot, dx * delta * 1.2, 0);
+        if (dx) {
+          // Strafe: push right, the view slides right, so the universe shifts left.
+          const ahead = renderer.xr.getCamera().getWorldDirection(new THREE.Vector3()).setY(0).normalize();
+          const right = new THREE.Vector3(-ahead.z, 0, ahead.x);
+          universe.position.addScaledVector(right, -dx * delta * 0.8);
+        }
         if (dy) transform(universe, pivot, Math.exp(-dy * delta * 1.4), 0);
       }
       moved = true;
