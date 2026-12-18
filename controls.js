@@ -198,7 +198,7 @@ export function createControls({ renderer, scene, getUniverse, onSelect, getPivo
           // Strafe: push right, the view slides right, so the universe shifts left.
           const ahead = renderer.xr.getCamera().getWorldDirection(new THREE.Vector3()).setY(0).normalize();
           const right = new THREE.Vector3(-ahead.z, 0, ahead.x);
-          universe.position.addScaledVector(right, -dx * delta * 0.8);
+          universe.position.addScaledVector(right, -dx * delta * 2.2);
         }
         if (dy) transform(universe, pivot, Math.exp(-dy * delta * 1.4), 0);
       }

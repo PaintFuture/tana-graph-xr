@@ -78,10 +78,12 @@ export function createBackdrop() {
   const group = new THREE.Group();
   const sky = new THREE.Mesh(
     new THREE.SphereGeometry(50, 48, 24),
-    new THREE.MeshBasicMaterial({ map: nebulaTexture(), side: THREE.BackSide, depthWrite: false, fog: false })
+    new THREE.MeshBasicMaterial({ map: nebulaTexture(), side: THREE.BackSide, depthWrite: false, fog: false, transparent: true, opacity: 0.2 })
   );
   sky.renderOrder = -2;
   group.add(sky, stars(3200, 1.3, 0.35), stars(500, 2.4, 0.5), stars(40, 3.6, 0.5));
+  // Keep the backdrop subtle so the knowledge cloud stands out.
+  for (const points of group.children.slice(1)) points.material.transparent = true, points.material.opacity = 0.2;
   const turn = new THREE.Quaternion();
   const axis = new THREE.Vector3(0.2, 1, 0.1).normalize();
   const none = new THREE.Quaternion();

@@ -118,9 +118,8 @@ function select(i, remember = true) {
   }
 
   const tags = node.tags.map((t) => `#${t}`).join(' ');
-  const counts = KINDS.map((k, t) => [links.filter((l) => l.type === t).length, k]).filter(([c]) => c).map(([c, k]) => `${c} ${k}`).join(' · ');
   const title = label(
-    [node.name, ...(tags ? [{ text: tags, color: '#ffc861' }] : []), { text: counts || 'no links', color: '#9aa5c4' }],
+    [node.name, ...(tags ? [{ text: tags, color: '#ffc861' }] : [])],
     { height: 0.024, center: [0, 0] }
   );
   scene.add(title);
