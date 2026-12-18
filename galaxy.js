@@ -10,24 +10,37 @@ const vertexShader = `
   attribute float fade;
   uniform float zoom;
   uniform float height;
+  uniform vec3 lightOrigin[2];
+  uniform vec3 lightDir[2];
+  uniform float lightPower[2];
   varying vec3 vTint;
   varying float vFade;
+  varying float vLit;
   void main() {
+    // Stars inside the cone of a controller's light grow, brighten and show up even in the faint shell.
+    float lit = 0.0;
+    for (int k = 0; k < 2; k++) {
+      vec3 d = position - lightOrigin[k];
+      float t = dot(d, lightDir[k]);
+      if (t > 0.0) lit = max(lit, lightPower[k] * smoothstep(0.09, 0.0, length(d - t * lightDir[k]) / t));
+    }
     vec4 mv = modelViewMatrix * vec4(position, 1.0);
     gl_Position = projectionMatrix * mv;
-    gl_PointSize = clamp(size * sqrt(zoom) * projectionMatrix[1][1] * height * 0.5 / -mv.z * (0.5 + 0.5 * fade), 2.0, 64.0);
+    gl_PointSize = clamp(size * sqrt(zoom) * projectionMatrix[1][1] * height * 0.5 / -mv.z * (0.5 + 0.5 * fade) * (1.0 + 1.6 * lit), 2.0, 64.0);
     vTint = tint;
-    vFade = fade;
+    vFade = max(fade, lit);
+    vLit = lit;
   }`;
 const fragmentShader = `
   varying vec3 vTint;
   varying float vFade;
+  varying float vLit;
   void main() {
     float d = length(gl_PointCoord - 0.5) * 2.0;
     if (d > 1.0) discard;
     float core = smoothstep(0.38, 0.0, d);
     float glow = exp(-d * d * 4.0) * 0.55;
-    gl_FragColor = vec4(mix(vTint, vec3(1.0), core * 0.3), (core + glow * 0.8) * vFade);
+    gl_FragColor = vec4(mix(vTint, vec3(1.0), core * 0.3 + vLit * 0.4), (core + glow * 0.8) * vFade);
   }`;
 
 function glowTexture() {
@@ -121,7 +134,12 @@ export function createGalaxy(universe) {
   starGeometry.setAttribute('tint', new THREE.BufferAttribute(shownTint, 3));
   starGeometry.setAttribute('fade', new THREE.BufferAttribute(shownFade, 1));
   starGeometry.setAttribute('size', new THREE.BufferAttribute(size, 1));
-  const uniforms = { zoom: { value: 1 }, height: { value: 1000 } };
+  const uniforms = {
+    zoom: { value: 1 }, height: { value: 1000 },
+    lightOrigin: { value: [new THREE.Vector3(), new THREE.Vector3()] },
+    lightDir: { value: [new THREE.Vector3(0, 0, -1), new THREE.Vector3(0, 0, -1)] },
+    lightPower: { value: [0, 0] },
+  };
   const stars = new THREE.Points(starGeometry, new THREE.ShaderMaterial({
     uniforms, vertexShader, fragmentShader, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
   }));
@@ -209,6 +227,19 @@ export function createGalaxy(universe) {
     return best;
   };
 
+  // Lights are world-space rays ({ ray, power }); the stars need them in the universe's own space.
+  const light = (lights) => {
+    group.updateWorldMatrix(true, false);
+    inverse.copy(group.matrixWorld).invert();
+    for (let k = 0; k < 2; k++) {
+      const l = lights[k];
+      uniforms.lightPower.value[k] = l ? l.power : 0;
+      if (!l) continue;
+      uniforms.lightOrigin.value[k].copy(l.ray.origin).applyMatrix4(inverse);
+      uniforms.lightDir.value[k].copy(l.ray.direction).transformDirection(inverse);
+    }
+  };
+
   // Layouts: 'galaxy', 'life' or 'timeline'. Call update every frame; it eases to the chosen one.
   const OPACITY = {
     galaxy: { filaments: 0.11, axis: 0, galaxy: 0.11, life: 0 },
@@ -248,5 +279,5 @@ export function createGalaxy(universe) {
     return true;
   };
 
-  return { group, uniforms, tagColors, areaColors, neighbours, pick, current, setView, update };
+  return { group, uniforms, tagColors, areaColors, neighbours, pick, light, current, fade: shownFade, setView, update };
 }

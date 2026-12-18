@@ -31,13 +31,13 @@ scene.add(dust);
 let universe = null; // data from the worker
 let galaxy = null;   // its drawing
 let selected = -1;
-let flight = null;   // where the camera is heading
+let flight = null;   // the journey in progress
 let overlay = [];    // highlight lines and labels of the selection
 let labels = { galaxy: [], life: [], timeline: [] }; // text that goes with each view
 const VIEWS = [['galaxy', 'Galaxy'], ['life', 'Life map'], ['timeline', 'Timeline']];
 let viewName = 'galaxy';
-let xrButtons = [];  // the controls inside the headset
-let buttonsPlaced = true;
+let awaitingPose = false; // in the headset, until it reports where the viewer is
+let toast = null;
 let history = [];    // stars visited, for "Back"
 let hover = null;    // name of the star being pointed at
 let hovered = -1;
@@ -54,19 +54,21 @@ function build(data) {
   galaxy.group.position.copy(HOME);
   galaxy.group.quaternion.copy(TILT);
   scene.add(galaxy.group);
-  const make = (list) => list.map(({ text, at, color = '#cdd6f4', height }) => {
+  const make = (list) => list.map(({ text, at, color = '#cdd6f4', height, focus }) => {
     const sprite = label([text], { height, back: null, color });
     scene.add(sprite);
-    return { sprite, at: new THREE.Vector3(...at) };
+    return { sprite, at: new THREE.Vector3(...at), focus: focus && { center: new THREE.Vector3(...focus.center), radius: focus.radius } };
   });
   const STATUS = { ongoing: '#ffffff', '': '#cdd6f4', 'someday/maybe': '#9aa5c4', finished: '#7d88aa', dropped: '#5d6785' };
   labels = {
     galaxy: make(data.galaxies.filter((g) => g.count >= 60).map((g) => ({
       text: g.name, at: [g.center[0], g.center[1] + g.radius * 0.35, g.center[2]], height: 0.04,
+      focus: { center: g.center, radius: g.radius },
     }))),
     life: make([
       ...data.life.areas.map((a, i) => ({
         text: a.name, at: [a.center[0], a.center[1] + a.radius * 0.7, a.center[2]], height: 0.05,
+        focus: { center: a.center, radius: a.radius },
         color: `#${galaxy.areaColors[i].clone().convertLinearToSRGB().getHexString()}`,
       })),
       ...data.life.items.map((it) => ({
@@ -133,15 +135,69 @@ function select(i, remember = true) {
   fly(i);
 }
 
+// ---- flying ----
+// The viewer's eye and view direction, in the headset or on the desktop.
+function viewer() {
+  const view = renderer.xr.isPresenting ? renderer.xr.getCamera() : camera;
+  return { eye: view.getWorldPosition(new THREE.Vector3()), dir: view.getWorldDirection(new THREE.Vector3()) };
+}
+
+// Glide so that a point of the universe (local coordinates) arrives at `anchor` at the given scale.
+// On long trips the view pulls back in the middle, so the way there can be seen.
+function flyTo(local, scale, anchor, arrive) {
+  const group = galaxy.group;
+  group.updateMatrixWorld();
+  const from = group.localToWorld(local.clone());
+  const far = from.distanceTo(anchor);
+  flight = {
+    local, from, anchor, arrive, t: 0,
+    s0: group.scale.x, s1: scale,
+    duration: 0.8 + 0.6 * Math.min(1, far / 2),
+    pull: Math.min(1.1, far * 0.7),
+  };
+}
+
+function advance(delta) {
+  const f = flight;
+  const group = galaxy.group;
+  f.t = Math.min(1, f.t + delta / f.duration);
+  const e = f.t * f.t * (3 - 2 * f.t);
+  const scale = THREE.MathUtils.clamp(Math.exp(THREE.MathUtils.lerp(Math.log(f.s0), Math.log(f.s1), e) - f.pull * Math.sin(Math.PI * f.t)), 0.2, 30);
+  group.scale.setScalar(scale);
+  group.position.lerpVectors(f.from, f.anchor, e).sub(f.local.clone().multiplyScalar(scale).applyQuaternion(group.quaternion));
+  if (f.t >= 1) { flight = null; f.arrive?.(); }
+}
+
 // Bring a star to arm's length in front of the viewer and zoom in on it.
 function fly(i) {
-  const view = renderer.xr.isPresenting ? renderer.xr.getCamera() : camera;
-  const eye = view.getWorldPosition(new THREE.Vector3());
-  const anchor = view.getWorldDirection(new THREE.Vector3()).multiplyScalar(0.85).add(eye);
+  const { eye, dir } = viewer();
   const scale = THREE.MathUtils.clamp(Math.max(galaxy.group.scale.x, 4), 0.2, 30);
-  const local = new THREE.Vector3().fromArray(galaxy.current, i * 3);
-  const position = anchor.sub(local.multiplyScalar(scale).applyQuaternion(galaxy.group.quaternion));
-  flight = { position, scale };
+  flyTo(new THREE.Vector3().fromArray(galaxy.current, i * 3), scale, dir.multiplyScalar(0.85).add(eye), () => nearby(i));
+}
+
+// Fly to a whole area or galaxy so that it fills a comfortable part of the view.
+function flyToArea({ center, radius }) {
+  clearSelection();
+  const { eye, dir } = viewer();
+  flyTo(center, THREE.MathUtils.clamp(0.4 / radius, 0.3, 30), dir.multiplyScalar(1.1).add(eye));
+}
+
+// Once there, name the stars around the focus (without the faint outer shell).
+function nearby(i) {
+  if (selected !== i) return;
+  const c = galaxy.current, f = galaxy.fade;
+  const linked = new Set(galaxy.neighbours(i).slice(0, 14).map((l) => l.node));
+  const near = [];
+  for (let j = 0; j < universe.nodes.length; j++) {
+    if (j === i || f[j] < 0.3 || linked.has(j)) continue;
+    near.push([(c[j * 3] - c[i * 3]) ** 2 + (c[j * 3 + 1] - c[i * 3 + 1]) ** 2 + (c[j * 3 + 2] - c[i * 3 + 2]) ** 2, j]);
+  }
+  near.sort((a, b) => a[0] - b[0]);
+  for (const [, j] of near.slice(0, 16)) {
+    const sprite = label([{ text: universe.nodes[j].name, color: '#8d97b8' }], { height: 0.013, back: null });
+    scene.add(sprite);
+    overlay.push({ object: sprite, node: j });
+  }
 }
 
 function showCard(node, links, tags) {
@@ -204,7 +260,8 @@ function overview() {
     const yaw = Math.atan2(eye.x - position.x, eye.z - position.z);
     galaxy.group.quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw));
   }
-  flight = { position, scale: viewName === 'life' ? 1.5 : 1 }; // the life map is compact
+  updateControls.resetTilt();
+  flyTo(new THREE.Vector3(), viewName === 'life' ? 1.5 : 1, position); // the life map is compact
 }
 
 function setView(name) {
@@ -222,34 +279,27 @@ $('views').replaceChildren(...VIEWS.map(([name, text]) => {
 }));
 $('views').firstChild.classList.add('on');
 
-function showXrButton() {
-  xrButtons.forEach((b) => discard(b.sprite));
-  xrButtons = [];
-  if (!renderer.xr.isPresenting) return;
-  xrButtons = [
-    { text: 'Back', run: back },
-    { text: 'Overview', run: overview },
-    ...VIEWS.map(([name, text]) => ({ text, run: () => setView(name) })),
-  ].map(({ text, run }) => {
-    const sprite = label([text], { height: 0.038, back: 'rgba(40,52,100,0.9)' });
-    scene.add(sprite);
-    return { sprite, run };
-  });
-  buttonsPlaced = false;
+// Switch view: both triggers together in the headset. A short caption says which one.
+function cycleView() {
+  const next = VIEWS[(VIEWS.findIndex(([name]) => name === viewName) + 1) % VIEWS.length];
+  setView(next[0]);
+  say(next[1]);
 }
 
-// Once the headset reports a pose, put the universe and buttons where this viewer is.
-function placeButtons() {
-  const view = renderer.xr.getCamera();
-  const eye = view.getWorldPosition(new THREE.Vector3());
+function say(text) {
+  if (toast) discard(toast.sprite);
+  const sprite = label([text], { height: 0.05, back: 'rgba(40,52,100,0.9)' });
+  scene.add(sprite);
+  toast = { sprite, until: performance.now() + 1800 };
+  const { eye, dir } = viewer();
+  sprite.position.copy(eye).addScaledVector(dir.setY(0).normalize(), 0.9).y = eye.y - 0.2;
+}
+
+// Once the headset reports a pose, put the universe where this viewer is.
+function placeUniverse() {
+  const eye = renderer.xr.getCamera().getWorldPosition(new THREE.Vector3());
   if (eye.lengthSq() === 0) return;
-  const ahead = view.getWorldDirection(new THREE.Vector3()).setY(0).normalize();
-  const right = new THREE.Vector3(-ahead.z, 0, ahead.x);
-  xrButtons.forEach((b, i) => {
-    b.sprite.position.copy(eye).addScaledVector(ahead, 0.8).addScaledVector(right, (i - (xrButtons.length - 1) / 2) * 0.21);
-    b.sprite.position.y = eye.y - 0.55;
-  });
-  buttonsPlaced = true;
+  awaitingPose = false;
   overview();
 }
 
@@ -286,7 +336,8 @@ canvas.addEventListener('pointerup', (e) => {
   if (drag && drag.travel < 5 && galaxy) {
     raycaster.setFromCamera(new THREE.Vector2((e.clientX / innerWidth) * 2 - 1, 1 - (e.clientY / innerHeight) * 2), camera);
     const hit = galaxy.pick(raycaster.ray);
-    hit >= 0 ? select(hit) : clearSelection();
+    const area = hit < 0 && labelAt();
+    hit >= 0 ? select(hit) : area ? flyToArea(area.focus) : clearSelection();
   }
   drag = null;
 });
@@ -312,6 +363,9 @@ function frameView() {
 addEventListener('resize', frameView);
 frameView();
 
+// The area or galaxy name under the ray, if any.
+const labelAt = () => labels[viewName].find((l) => l.focus && l.sprite.visible && raycaster.intersectObject(l.sprite).length);
+
 const updateControls = createControls({
   renderer,
   scene,
@@ -320,11 +374,17 @@ const updateControls = createControls({
     if (!galaxy) return;
     raycaster.ray.copy(ray);
     raycaster.camera = renderer.xr.getCamera();
-    const button = xrButtons.find((b) => raycaster.intersectObject(b.sprite).length);
-    if (button) return button.run();
     const hit = galaxy.pick(ray);
-    hit >= 0 ? select(hit) : clearSelection();
+    const area = hit < 0 && labelAt();
+    hit >= 0 ? select(hit) : area ? flyToArea(area.focus) : clearSelection();
   },
+  getPivot: () => (selected >= 0 && galaxy ? worldOf(selected) : null),
+  aim: (ray) => {
+    const hit = galaxy ? galaxy.pick(ray) : -1;
+    return hit >= 0 ? worldOf(hit, at).distanceTo(ray.origin) : 0;
+  },
+  onChord: (kind) => (kind === 'trigger' ? cycleView() : overview()), // both triggers / both grips
+  onStick: () => back(),                                              // press a thumbstick
 });
 
 // Show the name of the star a controller, hand or mouse points at, before it is selected.
@@ -364,12 +424,7 @@ function frame(time) {
   dust.follow(galaxy?.group.quaternion, time / 1000);
   if (galaxy) {
     const group = galaxy.group;
-    if (flight) {
-      const k = 1 - Math.exp(-delta * 5);
-      group.position.lerp(flight.position, k);
-      group.scale.setScalar(THREE.MathUtils.lerp(group.scale.x, flight.scale, k));
-      if (group.position.distanceTo(flight.position) < 0.002) flight = null;
-    }
+    if (flight) advance(delta);
     group.updateMatrixWorld();
     const view = renderer.xr.isPresenting ? renderer.xr.getCamera().cameras[0] : null;
     galaxy.uniforms.height.value = view?.viewport?.height ?? renderer.domElement.height;
@@ -382,9 +437,11 @@ function frame(time) {
       for (const l of list) { l.sprite.visible = name === viewName; group.localToWorld(l.sprite.position.copy(l.at)); }
     }
     for (const o of overlay) if (o.node !== undefined) o.object.position.copy(worldOf(o.node, at));
+    galaxy.light(renderer.xr.isPresenting ? updateControls.lights() : []);
   }
 
-  if (!buttonsPlaced && renderer.xr.isPresenting) placeButtons();
+  if (awaitingPose && renderer.xr.isPresenting) placeUniverse();
+  if (toast && performance.now() > toast.until) { discard(toast.sprite); toast = null; }
   if (galaxy && time - pointed > 100) {
     pointed = time;
     const ray = renderer.xr.isPresenting ? updateControls.pointer() : null;
@@ -492,12 +549,11 @@ async function enter(sessionMode) {
       scene.background = SPACE;
       dust.visible = true;
       setButtons(false);
-      showXrButton();
+      awaitingPose = false;
       overview();
     });
     await renderer.xr.setSession(session);
-    showXrButton();
-    overview();
+    awaitingPose = true;
   } catch (error) {
     setButtons(false);
     $('xr').textContent = `Could not start XR: ${error.message}`;
@@ -515,7 +571,7 @@ async function setupXR() {
     $('modes').append(button);
   }
   return $('modes').children.length
-    ? 'In the headset: trigger or pinch selects a star, hold and move drags, two hands zoom and turn.'
+    ? 'In the headset: trigger or pinch selects a star or area and flies there, hold and move drags, two hands zoom and turn. Both triggers: next view. Both grips: overview. Press a stick: back. Left stick: orbit and closer/further. Right stick: orbit and view from above or below.'
     : 'Drag to turn, scroll to zoom, click a star.';
 }
 
